@@ -376,14 +376,14 @@ limits(Trial) ->
     Deadline = 20,
     Before = pages(),
     {TermUs, [{error, timeout}]} = timer:tc(fun() ->
-        barrel_design_guest:run(Loop, with_limits(Spec, #{fuel => 10000000, timeout_ms => Deadline}),
+        guest_run(Loop, with_limits(Spec, #{fuel => 10000000, timeout_ms => Deadline}),
                                 [#{}], #{retries => 0})
     end),
     ok = wait(fun() -> pages() =:= Before end, 2000),
     After = pages(),
     Fuel = 50000,
     {FuelUs, [{error, out_of_fuel}]} = timer:tc(fun() ->
-        barrel_design_guest:run(Loop, with_limits(Spec, #{fuel => Fuel}), [#{}], #{retries => 0})
+        guest_run(Loop, with_limits(Spec, #{fuel => Fuel}), [#{}], #{retries => 0})
     end),
     {Docs, AtCrash, RecoveryMs, Valid} = recovery(),
     [Trial, Deadline, TermUs / 1000, Fuel, FuelUs, Before, After, Docs, AtCrash, RecoveryMs, Valid].
@@ -417,6 +417,12 @@ recovery() ->
 
 with_limits(#{limits := L} = Spec, More) -> Spec#{limits := maps:merge(L, More)}.
 
+%% Direct runner calls take a guest slot like every other caller.
+guest_run(Module, Spec, Docs, Opts) ->
+    barrel_design_slots:with(<<"bench">>, infinity, fun(Slot) ->
+        barrel_design_guest:run(Module, Spec, Docs, Opts#{slot => Slot})
+    end).
+
 %% First engine load of the Zig guest in a fresh VM (this includes
 %% loading the runtime's own code on first use), then the per-document
 %% cost of maps in batches of 64, each in a fresh instance, after 500
@@ -431,9 +437,9 @@ cold(Trial) ->
              value => #{type => i64}, limits => barrel_design_manifest:default_limits()},
     Doc = fun(I) -> #{<<"customer">> => integer_to_binary(I rem ?CUSTOMERS),
                       <<"due_on">> => <<"2026-12-01">>, <<"line_cents">> => [1000 + I, -250, 25]} end,
-    _ = barrel_design_guest:run(H, Spec, [Doc(I) || I <- lists:seq(1, 500)], #{}),
+    _ = guest_run(H, Spec, [Doc(I) || I <- lists:seq(1, 500)], #{}),
     PerDoc = [begin
-        {Us, R} = timer:tc(fun() -> barrel_design_guest:run(H, Spec, [Doc(I) || I <- lists:seq(1, 64)], #{}) end),
+        {Us, R} = timer:tc(fun() -> guest_run(H, Spec, [Doc(I) || I <- lists:seq(1, 64)], #{}) end),
         64 = length([ok || {ok, [_]} <- R]),
         Us / 64
     end || _ <- lists:seq(1, 200)],

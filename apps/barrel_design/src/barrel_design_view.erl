@@ -315,25 +315,25 @@ run_maps(Changes, #{map := native} = Def, _Rt, _S) ->
     {ok, maps:from_list([{Id, barrel_design_native:map(Def, Doc)}
                          || #{id := Id, doc := Doc} <- Changes])};
 run_maps(Changes, _Def, #{handle := H, spec := Spec, digest := Digest}, #{db := Db}) ->
-    case barrel_design_slots:try_acquire(Db) of
+    case barrel_design_slots:acquire(Db) of
         busy -> busy;
-        ok ->
+        {ok, Slot} ->
             Docs = [Doc || #{doc := Doc} <- Changes],
             try
-                Results = guest_run(H, Spec, Docs, Digest),
+                Results = guest_run(H, Spec, Docs, Digest, Slot),
                 {ok, maps:from_list(lists:zip([Id || #{id := Id} <- Changes], Results))}
             after
-                barrel_design_slots:release(Db)
+                barrel_design_slots:release(Slot)
             end
     end.
 
 %% A restarted engine lost the module: load it again from our bytes.
-guest_run(H, Spec, Docs, Digest) ->
-    Results = barrel_design_guest:run(H, Spec, Docs, #{}),
+guest_run(H, Spec, Docs, Digest, Slot) ->
+    Results = barrel_design_guest:run(H, Spec, Docs, #{slot => Slot}),
     case lists:member({error, module_not_loaded}, Results) of
         true ->
             {ok, H1} = barrel_design_modules:reload(Digest),
-            barrel_design_guest:run(H1, Spec, Docs, #{});
+            barrel_design_guest:run(H1, Spec, Docs, #{slot => Slot});
         false ->
             Results
     end.

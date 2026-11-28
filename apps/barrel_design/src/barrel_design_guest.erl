@@ -34,19 +34,23 @@
 -export_type([result/0]).
 
 %% @doc Map each document; results come back in document order. Opts:
-%% `retries' for a document that timed out or whose job died (default
-%% 2) before its error is reported.
+%% `slot', the barrel_design_slots slot the caller holds (required: no
+%% guest runs outside the node's budget), and `retries' for a document
+%% that timed out or whose job died (default 2) before its error is
+%% reported.
 -spec run(term(), map(), [map()], map()) -> [result()].
 run(_Module, _Spec, [], _Opts) ->
     [];
-run(Module, Spec, Docs, Opts) ->
+run(Module, Spec, Docs, #{slot := Slot} = Opts) ->
     Retries = maps:get(retries, Opts, 2),
     Indexed = lists:zip(lists:seq(1, length(Docs)), Docs),
-    batch(Module, Spec, Indexed, Retries, Retries, []).
+    batch(Module, Spec#{slot => Slot}, Indexed, Retries, Retries, []);
+run(_Module, _Spec, _Docs, _Opts) ->
+    error(no_slot).
 
 batch(_Module, _Spec, [], _Left, _Retries, Acc) ->
     lists:reverse(Acc);
-batch(Module, Spec, Pending, Left, Retries, Acc) ->
+batch(Module, #{slot := Slot} = Spec, Pending, Left, Retries, Acc) ->
     #{limits := #{timeout_ms := Timeout, max_heap_words := Heap}} = Spec,
     Ref = make_ref(),
     Parent = self(),
@@ -54,6 +58,9 @@ batch(Module, Spec, Pending, Left, Retries, Acc) ->
                            [monitor, {message_queue_data, off_heap},
                             {max_heap_size, #{size => Heap, kill => true,
                                               error_logger => false}}]),
+    %% bound before it starts: the slot then lives until the job is gone
+    ok = barrel_design_slots:bind(Slot, Job),
+    Job ! {Ref, go},
     case collect(Ref, Job, Mon, Pending, Timeout, Acc) of
         {done, Acc1} ->
             lists:reverse(Acc1);
@@ -103,6 +110,10 @@ flush(Ref) ->
 
 job(Parent, Ref, Module, Spec, Pending) ->
     PMon = erlang:monitor(process, Parent),
+    receive
+        {Ref, go} -> ok;
+        {'DOWN', PMon, process, Parent, _} -> exit(normal)
+    end,
     lists:foreach(fun({I, Doc}) ->
         receive {'DOWN', PMon, process, Parent, _} -> exit(normal)
         after 0 -> ok
