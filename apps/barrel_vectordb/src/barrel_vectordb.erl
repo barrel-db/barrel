@@ -543,7 +543,8 @@ peek(Store, Limit) ->
 %% @doc Search for similar documents using text query.
 %%
 %% Embeds the query text and finds the most similar documents using
-%% approximate nearest neighbor search (HNSW).
+%% approximate nearest neighbor search. With a metadata filter the store
+%% scans for exact nearest neighbors within the scope.
 %%
 %% == Example ==
 %% ```
@@ -598,7 +599,7 @@ search_vector(Store, Vector, Opts) when is_list(Vector) ->
 %%
 %% @param Store Store name or pid
 %% @param Query Text query for BM25 search
-%% @param Opts Search options (k)
+%% @param Opts Search options (k, filter)
 %% @returns `{ok, Results}' list of `{DocId, Score}' tuples sorted by BM25 score
 -spec search_bm25(store(), text(), search_opts()) ->
     {ok, [{id(), float()}]} | {error, term()}.
@@ -629,7 +630,7 @@ search_bm25(Store, Query, Opts) when is_binary(Query) ->
 %% @param Store Store name or pid
 %% @param Query Text query (used for the BM25 leg)
 %% @param Opts Search options (k, bm25_weight, vector_weight, fusion,
-%%        rrf_k, query_vector, include_text, include_metadata)
+%%        rrf_k, query_vector, filter, include_text, include_metadata)
 %% @returns `{ok, Results}' list of result maps sorted by combined score
 -spec search_hybrid(store(), text(), search_opts()) ->
     {ok, [search_result()]} | {error, term()}.

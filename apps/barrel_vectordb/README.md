@@ -606,10 +606,16 @@ close, a kill or an interrupted compaction. See [disk BM25](docs/bm25-disk.md).
 | Option | Default | Description |
 |--------|---------|-------------|
 | `k` | 5 | Number of results to return |
-| `filter` | - | Function `fun(Metadata) -> boolean()` to filter results |
+| `filter` | - | Predicate `fun(Metadata) -> boolean()` applied before top-k in vector, BM25 and hybrid search |
 | `include_text` | true | Include text in results |
 | `include_metadata` | true | Include metadata in results |
 | `ef_search` | max(k, 50) | Search width (higher = better recall, slower) |
+
+With a filter, vector search scans the stored vectors and keeps up to `k`
+eligible neighbors. Runtime grows with the number of vectors in the store.
+BM25 uses collection-wide term statistics and ranks matching documents
+within the scope. Hybrid search applies the predicate in both branches
+before fusion. Use a fast, deterministic predicate.
 
 ## HNSW Parameters
 

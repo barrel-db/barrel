@@ -68,7 +68,7 @@
     new/1,
     add/3,
     remove/2,
-    search/3,
+    search/3, search/4,
     get_vector/2,
     encode/2,
     stats/1
@@ -202,6 +202,10 @@ remove(Index, DocId) ->
 %% Returns list of {DocId, Score} sorted by score descending.
 -spec search(bm25_index(), binary(), pos_integer()) -> [{binary(), float()}].
 search(Index, Query, K) ->
+    search(Index, Query, K, fun(_) -> true end).
+
+%% Keep collection-wide term statistics and rank eligible matches.
+search(Index, Query, K, Eligible) ->
     #{docs := Docs, vocab := Vocab, total_docs := N,
       total_tokens := TotalTokens, config := Config} = Index,
 
@@ -219,7 +223,7 @@ search(Index, Query, K) ->
             Scores = maps:fold(
                 fun(DocId, DocInfo, Acc) ->
                     Score = score_document(DocInfo, QueryTermCounts, Vocab, N, AvgDL, Config),
-                    case Score > 0 of
+                    case Score > 0 andalso Eligible(DocId) of
                         true -> [{DocId, Score} | Acc];
                         false -> Acc
                     end

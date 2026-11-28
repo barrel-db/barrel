@@ -1547,6 +1547,9 @@ combine_peek_results([{Key, VectorBin} | KVs], [MetaResult | Ms], [TextResult | 
 %%   - filter: function to filter by metadata
 %%   - include_text: include text in results (default true)
 %%   - include_metadata: include metadata in results (default true)
+do_search(QueryVector, #{filter := Filter} = Opts, State) ->
+    try scoped_vectors(QueryVector, Filter, Opts, State)
+    catch throw:{scope_error, Reason} -> {error, Reason} end;
 do_search(QueryVector, Opts, #state{db = Db, index = Index, index_module = Mod,
                                      cf_metadata = CfM, cf_text = CfT,
                                      docstore = Docstore}) ->
@@ -1563,30 +1566,104 @@ do_search(QueryVector, Opts, #state{db = Db, index = Index, index_module = Mod,
             %% Check what data to include
             IncludeText = maps:get(include_text, Opts, true),
             IncludeMeta = maps:get(include_metadata, Opts, true),
-            Filter = maps:get(filter, Opts, fun(_) -> true end),
-
-            %% Only fetch what's needed (skip lookups if not needed and no filter)
-            NeedMeta = IncludeMeta orelse Filter =/= fun(_) -> true end,
 
             {MetaResults, TextResults} =
-                docstore_search_fetch(Docstore, Db, CfM, CfT, Ids, NeedMeta, IncludeText),
+                docstore_search_fetch(Docstore, Db, CfM, CfT, Ids, IncludeMeta, IncludeText),
 
             %% Combine results
             Results = combine_search_results(Ids, Distances, MetaResults, TextResults,
-                                             Filter, IncludeText, IncludeMeta),
+                                             IncludeText, IncludeMeta),
             {ok, Results}
     end.
 
-%% Combine HNSW results with fetched metadata/text
-combine_search_results(Ids, Distances, MetaResults, TextResults, Filter, IncludeText, IncludeMeta) ->
-    combine_search_results(Ids, Distances, MetaResults, TextResults,
-                           Filter, IncludeText, IncludeMeta, []).
+%% An approximate search over the whole graph can miss every eligible row.
+%% Scan the durable vectors for scoped requests, retaining at most K winners.
+scoped_vectors(Query, Filter, Opts, #state{db = Db, cf_vectors = V,
+                                          index_module = Mod, index = Index, dimension = Dim} = State)
+  when length(Query) =:= Dim ->
+    K = maps:get(k, Opts, 5),
+    Metric = scoped_metric(Mod, Index),
+    Q = encode_vector(Query),
+    Visit = fun(Id, Vec, Best) ->
+        case eligible(Id, Filter, State) of
+            false -> Best;
+            true ->
+                Distance = scoped_distance(Metric, Q, Vec),
+                Next = gb_sets:add({Distance, Id}, Best),
+                case gb_sets:size(Next) > K of
+                    true -> element(2, gb_sets:take_largest(Next));
+                    false -> Next
+                end
+        end
+    end,
+    case rocksdb:iterator(Db, V, [{fill_cache, false}]) of
+        {ok, Iter} ->
+            try
+                Best = scan_vectors(Iter, rocksdb:iterator_move(Iter, first), Visit, gb_sets:empty()),
+                Pairs = [{Id, 1.0 - D} || {D, Id} <- gb_sets:to_list(Best)],
+                {ok, hydrate_hybrid_results(Pairs, Opts, State)}
+            after rocksdb:iterator_close(Iter) end;
+        Error -> Error
+    end;
+scoped_vectors(Query, _, _, #state{dimension = Dim}) ->
+    {error, {dimension_mismatch, Dim, length(Query)}}.
 
-combine_search_results([], [], [], [], _Filter, _IncludeText, _IncludeMeta, Acc) ->
+scan_vectors(_, {error, invalid_iterator}, _, Best) -> Best;
+scan_vectors(_, {error, Reason}, _, _) -> throw({scope_error, Reason});
+scan_vectors(Iter, {ok, Id, Vec}, Visit, Best) ->
+    Next = Visit(Id, Vec, Best),
+    scan_vectors(Iter, rocksdb:iterator_move(Iter, next), Visit, Next).
+
+%% A reopened disk index carries its original metric even if the caller
+%% omits that option on reopen.
+scoped_metric(barrel_vectordb_diskann, Index) ->
+    barrel_vectordb_diskann:distance_metric(Index);
+scoped_metric(barrel_vectordb_index_hnsw, Index) ->
+    #{config := #{distance_fn := Metric}} = barrel_vectordb_index_hnsw:info(Index),
+    Metric;
+scoped_metric(barrel_vectordb_index_faiss, Index) ->
+    case barrel_vectordb_index_faiss:info(Index) of
+        #{distance_fn := euclidean} -> squared_l2;
+        #{distance_fn := cosine} -> cosine
+    end.
+
+scoped_distance(cosine, Q, V) -> barrel_vectordb_distance:cosine_distance(Q, V);
+scoped_distance(normalized_cosine, Q, V) -> barrel_vectordb_distance:cosine_distance_normalized(Q, V);
+scoped_distance(squared_l2, Q, V) ->
+    D = barrel_vectordb_distance:euclidean_distance(Q, V),
+    D * D;
+scoped_distance(euclidean, Q, V) -> barrel_vectordb_distance:euclidean_distance(Q, V).
+
+eligible(Id, Filter, #state{db = Db, cf_metadata = Cf, docstore = Store}) ->
+    Meta = case Store of
+        undefined ->
+            case rocksdb:get(Db, Cf, Id, []) of
+                {ok, Bin} -> binary_to_term(Bin);
+                not_found -> #{};
+                {error, Reason} -> throw({scope_error, Reason})
+            end;
+        {Module, Ctx} ->
+            case Module:get(Ctx, Id) of
+                {ok, _, M} -> M;
+                not_found -> #{};
+                {error, Reason} -> throw({scope_error, Reason})
+            end
+    end,
+    try Filter(Meta) of
+        B when is_boolean(B) -> B;
+        _ -> throw({scope_error, invalid_filter})
+    catch _:_ -> throw({scope_error, invalid_filter}) end.
+
+%% Combine HNSW results with fetched metadata/text
+combine_search_results(Ids, Distances, MetaResults, TextResults, IncludeText, IncludeMeta) ->
+    combine_search_results(Ids, Distances, MetaResults, TextResults,
+                           IncludeText, IncludeMeta, []).
+
+combine_search_results([], [], [], [], _IncludeText, _IncludeMeta, Acc) ->
     lists:reverse(Acc);
 combine_search_results([Id | Ids], [Distance | Distances],
                        [MetaRes | MetaResults], [TextRes | TextResults],
-                       Filter, IncludeText, IncludeMeta, Acc) ->
+                       IncludeText, IncludeMeta, Acc) ->
     %% Parse metadata if available. A missing row is NOT an error: index-only
     %% entries store no metadata (their doc data lives elsewhere), so they
     %% filter and return as empty metadata. Only fetch errors drop the hit.
@@ -1604,13 +1681,7 @@ combine_search_results([Id | Ids], [Distance | Distances],
         _ -> undefined
     end,
 
-    %% Check filter (skip only when metadata could not be fetched)
-    PassesFilter = case Metadata of
-        undefined -> false;
-        _ -> Filter(Metadata)
-    end,
-
-    case PassesFilter of
+    case Metadata =/= undefined of
         true ->
             %% Build result map with only requested fields
             Result0 = #{key => Id, score => 1.0 - Distance},
@@ -1623,10 +1694,10 @@ combine_search_results([Id | Ids], [Distance | Distances],
                 _ -> Result1
             end,
             combine_search_results(Ids, Distances, MetaResults, TextResults,
-                                   Filter, IncludeText, IncludeMeta, [Result2 | Acc]);
+                                   IncludeText, IncludeMeta, [Result2 | Acc]);
         false ->
             combine_search_results(Ids, Distances, MetaResults, TextResults,
-                                   Filter, IncludeText, IncludeMeta, Acc)
+                                   IncludeText, IncludeMeta, Acc)
     end.
 
 %%====================================================================
@@ -1798,30 +1869,40 @@ bm25_remove(Index, Id) ->
 %% Search BM25 index
 do_search_bm25(#state{bm25_index = undefined}, _Query, _Opts) ->
     {error, bm25_not_enabled};
-do_search_bm25(#state{bm25_index = Index, bm25_backend = memory}, Query, Opts) ->
+do_search_bm25(#state{bm25_index = Index, bm25_backend = Backend} = State, Query, Opts) ->
+    Mod = case Backend of
+        memory -> barrel_vectordb_bm25;
+        disk -> barrel_vectordb_bm25_disk
+    end,
     K = maps:get(k, Opts, 10),
-    Results = barrel_vectordb_bm25:search(Index, Query, K),
-    {ok, Results};
-do_search_bm25(#state{bm25_index = Index, bm25_backend = disk}, Query, Opts) ->
-    K = maps:get(k, Opts, 10),
-    Results = barrel_vectordb_bm25_disk:search(Index, Query, K),
-    {ok, Results}.
+    case maps:find(filter, Opts) of
+        error -> {ok, Mod:search(Index, Query, K)};
+        {ok, Filter} ->
+            Accept = fun(Id) -> eligible(Id, Filter, State) end,
+            try {ok, Mod:search(Index, Query, K, Accept)}
+            catch throw:{scope_error, Reason} -> {error, Reason} end
+    end.
 
 %% Hybrid search combining BM25 and vector results
 do_search_hybrid(#state{bm25_index = undefined}, _Query, _Opts, _State) ->
     {error, bm25_not_enabled};
 do_search_hybrid(#state{} = State, Query, Opts, Vector) ->
     K = maps:get(k, Opts, 10),
+    BranchOpts = Opts#{k => K * 2, include_text => false, include_metadata => false},
+    case do_search_bm25(State, Query, BranchOpts) of
+        {ok, BM25Results} ->
+            case do_search(Vector, BranchOpts, State) of
+                {ok, VectorResults} -> fuse_results(BM25Results, VectorResults, K, Opts, State);
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+fuse_results(BM25Results, VectorResults, K, Opts, State) ->
     BM25Weight = maps:get(bm25_weight, Opts, 0.5),
     VectorWeight = maps:get(vector_weight, Opts, 0.5),
     Fusion = maps:get(fusion, Opts, rrf),
     RRFk = maps:get(rrf_k, Opts, 60),  %% Configurable RRF constant
-
-    %% Get BM25 results
-    {ok, BM25Results} = do_search_bm25(State, Query, Opts#{k => K * 2}),
-
-    %% Get vector results
-    {ok, VectorResults} = do_search(Vector, Opts#{k => K * 2}, State),
 
     %% Merge results using RRF or linear combination
     Merged = case Fusion of

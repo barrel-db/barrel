@@ -30,6 +30,7 @@
     search/4,
     size/1,
     info/1,
+    distance_metric/1,
     get_vector/2,
     consolidate_deletes/1,
     needs_consolidation/1,
@@ -1395,6 +1396,12 @@ size(#diskann_index{size = Size, deleted_set = Deleted,
     TotalSize = Size + HotSize,
     TotalDeleted = sets:size(Deleted) + sets:size(HotDeleted),
     TotalSize - TotalDeleted.
+
+%% @doc Return the active metric used to score stored vectors.
+-spec distance_metric(diskann_index()) -> cosine | normalized_cosine | euclidean.
+distance_metric(#diskann_index{config = #diskann_config{distance_fn = cosine, assume_normalized = true}}) ->
+    normalized_cosine;
+distance_metric(#diskann_index{config = #diskann_config{distance_fn = Metric}}) -> Metric.
 
 %% @doc Get index info
 -spec info(diskann_index()) -> map().
