@@ -12,6 +12,19 @@
 %% that narrows too little only costs time. A source that returns rows
 %% in a known order says so through `ordered/2'; the executor then
 %% streams `ORDER BY' on that order instead of sorting.
+%%
+%% Deadlines: the executor fixes one absolute `deadline' (monotonic
+%% milliseconds) per call, from the caller's `deadline' or `timeout_ms',
+%% else from `default_timeout/2', and passes it in the options of every
+%% page. A source that reaches it returns the rows it has with
+%% `timeout => true' in the meta, and a continuation when it can resume.
+%%
+%% Resuming inside a page: when a fold reads a source, the options carry
+%% `pin => true'. A source that can replay a page exactly (under a
+%% snapshot) returns `page_start' in the meta, a continuation for the
+%% page's first row; the executor then resumes a fold that stopped inside
+%% a page at its first undelivered row. `release/2' is called with that
+%% value once the read has ended.
 -module(barrel_bql_source).
 
 -export([register/2, unregister/1, lookup/1, names/0]).
@@ -35,7 +48,12 @@
 
 -callback explain(Args :: map(), Query :: map()) -> map().
 
--optional_callbacks([ordered/2, explain/2]).
+-callback default_timeout(Db :: binary() | pid(), Args :: map()) ->
+    non_neg_integer() | infinity.
+
+-callback release(Args :: map(), PageStart :: term()) -> ok.
+
+-optional_callbacks([ordered/2, explain/2, default_timeout/2, release/2]).
 
 -define(BUILTIN, [<<"vector_top_k">>, <<"bm25_top_k">>, <<"hybrid_top_k">>]).
 

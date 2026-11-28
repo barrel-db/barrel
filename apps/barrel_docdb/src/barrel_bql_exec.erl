@@ -71,11 +71,18 @@ do_run(DbName, Plan, Opts) ->
 
 %% @doc Fold rows without materializing the full result (streamable
 %% plans paginate internally; materializing plans fold the built list).
-%% Fun(Row, Acc) -> {ok, Acc} | {stop, Acc}.
+%% Fun(Row, Acc) -> {ok, Acc} | {stop, Acc} | {stop_before, Acc}: `stop'
+%% consumes the row it was given, `stop_before' does not, so a source
+%% read's continuation resumes after or at that row.
+%%
+%% A source read has one deadline for the whole call (`deadline',
+%% `timeout_ms' or the source's default), checked before each row is
+%% handed over; reaching it returns `{timeout, Acc, Meta}', with a
+%% continuation when the plan streams.
 -spec fold(binary() | pid(), barrel_bql_lower:plan(), map(),
-           fun((map(), term()) -> {ok, term()} | {stop, term()}),
+           fun((map(), term()) -> {ok, term()} | {stop, term()} | {stop_before, term()}),
            term()) ->
-    {ok, term(), map()} | {error, term()}.
+    {ok, term(), map()} | {timeout, term(), map()} | {error, term()}.
 fold(Db, Plan, Opts, Fun, Acc) ->
     observe(Db, do_fold(Db, Plan, Opts, Fun, Acc)).
 
@@ -100,13 +107,16 @@ do_fold(DbName, Plan, Opts, Fun, Acc0) ->
 
 %% @doc Add the observed version (`instance_id', `last_seq', read after
 %% the run) to a successful result's meta.
--spec observe(binary() | pid(), {ok, term(), map()} | {error, term()}) ->
-    {ok, term(), map()} | {error, term()}.
+-spec observe(binary() | pid(), {ok, term(), map()} | {timeout, term(), map()} | {error, term()}) ->
+    {ok, term(), map()} | {timeout, term(), map()} | {error, term()}.
 observe(Db, {ok, Result, Meta}) ->
     case barrel_docdb:db_observed_version(Db) of
         {ok, Observed} -> {ok, Result, maps:merge(Meta, Observed)};
         {error, _} -> {ok, Result, Meta}
     end;
+observe(Db, {timeout, Result, Meta}) ->
+    {ok, _, Meta1} = observe(Db, {ok, Result, Meta}),
+    {timeout, Result, Meta1};
 observe(_Db, {error, _} = Error) ->
     Error.
 
@@ -239,7 +249,8 @@ fold_rows([], _Fun, Acc) ->
 fold_rows([Row | Rest], Fun, Acc0) ->
     case Fun(Row, Acc0) of
         {ok, Acc} -> fold_rows(Rest, Fun, Acc);
-        {stop, Acc} -> {stopped, Acc}
+        {stop, Acc} -> {stopped, Acc};
+        {stop_before, Acc} -> {stopped, Acc}
     end.
 
 %%====================================================================
@@ -283,6 +294,10 @@ source_plan(#{source := {source, _Name, Module, Args}, unnest := Unnest,
       query => #{where => DocWhere, order => SourceOrder, limit => Limit,
                  offset => Offset}}.
 
+%% One page of a source. A source page may carry in its meta
+%% `page_start', a continuation that replays this page under the same
+%% snapshot, and `timeout => true' when the source stopped at the
+%% request's deadline after the rows it returns.
 source_page(Db, #{module := Module, args := Args, query := Query}, Cont,
             ChunkSize, Opts) ->
     Q0 = Query#{chunk_size => ChunkSize},
@@ -290,7 +305,7 @@ source_page(Db, #{module := Module, args := Args, query := Query}, Cont,
         undefined -> Q0;
         _ -> Q0#{continuation => Cont}
     end,
-    case Module:run(Db, Args, Q, maps:without([params], Opts)) of
+    case Module:run(Db, Args, Q, maps:without([params, continuation], Opts)) of
         {ok, Rows, Meta} when is_list(Rows), is_map(Meta) ->
             {ok, Rows, maps:get(continuation, Meta, undefined),
              maps:remove(continuation, Meta)};
@@ -304,19 +319,84 @@ source_frames(Rows, #{match := Match}, Unnest, Residual) ->
               Frame <- frames_for(Row, Unnest),
               residual_match(Residual, Frame)].
 
-run_source(Db, Plan, Opts) ->
+%% The request's deadline, fixed once per call from `deadline'
+%% (monotonic milliseconds), `timeout_ms' or the source's own default,
+%% and passed unchanged to every page: later pages never restart the
+%% clock. A continuation carries no deadline, so a call resuming one
+%% has a budget of its own.
+with_deadline(Db, #{module := Module, args := Args}, Opts) ->
+    Deadline = case Opts of
+        #{deadline := D} -> D;
+        #{timeout_ms := T} when is_integer(T), T >= 0 -> now_ms() + T;
+        _ ->
+            _ = code:ensure_loaded(Module),
+            case erlang:function_exported(Module, default_timeout, 2) of
+                true ->
+                    case Module:default_timeout(Db, Args) of
+                        T when is_integer(T), T >= 0 -> now_ms() + T;
+                        _ -> infinity
+                    end;
+                false -> infinity
+            end
+    end,
+    (maps:remove(timeout_ms, Opts))#{deadline => Deadline}.
+
+now_ms() -> erlang:monotonic_time(millisecond).
+
+past(infinity) -> false;
+past(Deadline) -> now_ms() >= Deadline.
+
+%% Continuations of source plans: the next source page, or a position
+%% inside a page (its replayable start and the rows already delivered
+%% from it), as deterministic CBOR.
+encode_cont({next, C}) -> barrel_docdb_codec_cbor:encode_wire(#{<<"c">> => C});
+encode_cont({page, Start, N}) ->
+    barrel_docdb_codec_cbor:encode_wire(#{<<"p">> => Start, <<"n">> => N}).
+
+decode_cont(undefined) -> {ok, {next, undefined}};
+decode_cont(Bin) when is_binary(Bin) ->
+    try barrel_docdb_codec_cbor:decode_cbor(Bin) of
+        #{<<"c">> := C} -> {ok, {next, C}};
+        #{<<"p">> := Start, <<"n">> := N} when is_integer(N), N >= 0 -> {ok, {page, Start, N}};
+        _ -> {error, invalid_continuation}
+    catch
+        _:_ -> {error, invalid_continuation}
+    end;
+decode_cont(_) ->
+    {error, invalid_continuation}.
+
+%% Where a read resumes: a page start replays its page, then skips the
+%% rows already delivered.
+resume_at({next, C}) -> {C, 0};
+resume_at({page, Start, N}) -> {Start, N}.
+
+run_source(Db, Plan, Opts0) ->
     #{unnest := Unnest, post := Post} = Plan,
     #{residual := Residual, project := Project} = Post,
     Source = source_plan(Plan),
+    Opts = with_deadline(Db, Source, Opts0),
     case Source of
         #{streams := true} ->
             ChunkSize = maps:get(chunk_size, Opts, ?SOURCE_PAGE),
-            Cont = maps:get(continuation, Opts, undefined),
-            case source_page(Db, Source, Cont, ChunkSize, Opts) of
-                {ok, Rows, Next, SourceMeta} ->
-                    Frames = source_frames(Rows, Source, Unnest, Residual),
-                    Out = [project_frame(Project, F, Unnest) || F <- Frames],
-                    {ok, Out, chunk_meta(Next, length(Out), SourceMeta)};
+            case decode_cont(maps:get(continuation, Opts, undefined)) of
+                {ok, Cont} ->
+                    {From, Skip} = resume_at(Cont),
+                    case source_page(Db, Source, From, ChunkSize, Opts) of
+                        {ok, Rows, Next, SourceMeta} ->
+                            Frames = source_frames(Rows, Source, Unnest, Residual),
+                            Out = lists:nthtail(min(Skip, length(Frames)),
+                                                [project_frame(Project, F, Unnest) || F <- Frames]),
+                            Meta = chunk_meta(next_cont(Next), length(Out),
+                                              maps:remove(timeout, SourceMeta)),
+                            case SourceMeta of
+                                #{timeout := true} ->
+                                    {error, {timeout, (maps:remove(has_more, Meta))#{rows => Out}}};
+                                _ ->
+                                    {ok, Out, Meta}
+                            end;
+                        {error, _} = Error ->
+                            Error
+                    end;
                 {error, _} = Error ->
                     Error
             end;
@@ -345,9 +425,22 @@ run_source(Db, Plan, Opts) ->
             end
     end.
 
+next_cont(undefined) -> undefined;
+next_cont(C) -> encode_cont({next, C}).
+
+%% A materializing plan cannot resume: a source that stops at the
+%% deadline ends it with a timeout and no continuation.
 collect_source(Db, Source, Unnest, Residual, Need, Cap, Served, Cont, Acc, N,
                Opts) ->
+    case past(maps:get(deadline, Opts, infinity)) of
+        true -> {error, {timeout, #{}}};
+        false -> collect_page(Db, Source, Unnest, Residual, Need, Cap, Served, Cont, Acc, N, Opts)
+    end.
+
+collect_page(Db, Source, Unnest, Residual, Need, Cap, Served, Cont, Acc, N, Opts) ->
     case source_page(Db, Source, Cont, ?SOURCE_PAGE, Opts) of
+        {ok, _Rows, _Next, #{timeout := true} = SourceMeta} ->
+            {error, {timeout, #{source => maps:remove(timeout, SourceMeta)}}};
         {ok, Rows, Next, SourceMeta} ->
             Frames = source_frames(Rows, Source, Unnest, Residual),
             N1 = N + length(Frames),
@@ -367,17 +460,22 @@ collect_source(Db, Source, Unnest, Residual, Need, Cap, Served, Cont, Acc, N,
             Error
     end.
 
-fold_source(Db, Plan, Opts, Fun, Acc0) ->
+fold_source(Db, Plan, Opts0, Fun, Acc0) ->
     #{unnest := Unnest, post := Post} = Plan,
     #{residual := Residual, project := Project} = Post,
     case source_plan(Plan) of
         #{streams := true} = Source ->
+            Opts = with_deadline(Db, Source, Opts0),
             ChunkSize = maps:get(chunk_size, Opts, 100),
-            fold_source_pages(Db, Source, Unnest, Residual, Project, ChunkSize,
-                              maps:get(continuation, Opts, undefined), Fun,
-                              Acc0, 0, Opts);
+            case decode_cont(maps:get(continuation, Opts, undefined)) of
+                {ok, Cont} ->
+                    fold_source_pages(Db, Source, Unnest, Residual, Project, ChunkSize,
+                                      resume_at(Cont), Fun, Acc0, 0, Opts#{pin => true});
+                {error, _} = Error ->
+                    Error
+            end;
         _ ->
-            case run_source(Db, Plan, Opts) of
+            case run_source(Db, Plan, Opts0) of
                 {ok, Rows, Meta} ->
                     {_, Acc} = fold_rows(Rows, Fun, Acc0),
                     {ok, Acc, Meta};
@@ -386,28 +484,86 @@ fold_source(Db, Plan, Opts, Fun, Acc0) ->
             end
     end.
 
-fold_source_pages(Db, Source, Unnest, Residual, Project, ChunkSize, Cont, Fun,
+%% Pages are pinned: each one comes with a `page_start' that replays it
+%% under the same snapshot, so a stop inside a page resumes at its first
+%% undelivered row. The callback's `{stop, Acc}' consumes the row it was
+%% given, `{stop_before, Acc}' does not; the deadline is checked before
+%% each row is handed over, as `stop_before'.
+fold_source_pages(Db, Source, Unnest, Residual, Project, ChunkSize, {From, Skip}, Fun,
                   Acc0, Count, Opts) ->
-    case source_page(Db, Source, Cont, ChunkSize, Opts) of
-        {ok, Rows, Next, SourceMeta} ->
+    case source_page(Db, Source, From, ChunkSize, Opts) of
+        {ok, Rows, Next, SourceMeta0} ->
+            SourceMeta = maps:without([timeout, page_start], SourceMeta0),
+            Start = maps:get(page_start, SourceMeta0, undefined),
             Frames = source_frames(Rows, Source, Unnest, Residual),
             Out = [project_frame(Project, F, Unnest) || F <- Frames],
-            Count1 = Count + length(Out),
-            case fold_rows(Out, Fun, Acc0) of
-                {stopped, Acc} ->
-                    {ok, Acc, chunk_meta(Next, Count1, SourceMeta)};
-                {ok, Acc} when Next =:= undefined ->
-                    {ok, Acc, chunk_meta(undefined, Count1, SourceMeta)};
-                {ok, Acc} ->
-                    fold_source_pages(Db, Source, Unnest, Residual, Project,
-                                      ChunkSize, Next, Fun, Acc, Count1, Opts)
+            Todo = lists:nthtail(min(Skip, length(Out)), Out),
+            Deadline = maps:get(deadline, Opts, infinity),
+            case deliver(Todo, Fun, Acc0, Deadline, 0) of
+                {done, Acc} ->
+                    Count1 = Count + length(Todo),
+                    case {SourceMeta0, Next} of
+                        {#{timeout := true}, _} ->
+                            {timeout, Acc, chunk_meta(next_cont(Next), Count1, SourceMeta)};
+                        {_, undefined} ->
+                            ok = release(Source, Start),
+                            {ok, Acc, chunk_meta(undefined, Count1, SourceMeta)};
+                        _ ->
+                            fold_source_pages(Db, Source, Unnest, Residual, Project,
+                                              ChunkSize, {Next, 0}, Fun, Acc, Count1, Opts)
+                    end;
+                {Why, Acc, Delivered} ->
+                    Meta = chunk_meta(within(Source, Start, Skip + Delivered, length(Out), Next),
+                                      Count + Delivered, SourceMeta),
+                    case Why of
+                        stopped -> {ok, Acc, Meta};
+                        deadline -> {timeout, Acc, Meta}
+                    end
             end;
         {error, _} = Error ->
             Error
     end.
 
+deliver([], _Fun, Acc, _Deadline, _N) ->
+    {done, Acc};
+deliver([Row | Rest], Fun, Acc0, Deadline, N) ->
+    case past(Deadline) of
+        true -> {deadline, Acc0, N};
+        false ->
+            case Fun(Row, Acc0) of
+                {ok, Acc} -> deliver(Rest, Fun, Acc, Deadline, N + 1);
+                {stop, Acc} -> {stopped, Acc, N + 1};
+                {stop_before, Acc} -> {stopped, Acc, N}
+            end
+    end.
+
+%% The continuation after `Done' rows of a page of `Total': the next
+%% page when the page is used up, else a position inside it, which needs
+%% the page's replayable start.
+within(Source, Start, Done, Total, Next) when Done >= Total ->
+    case Next of
+        undefined -> ok = release(Source, Start), undefined;
+        _ -> next_cont(Next)
+    end;
+within(_Source, undefined, _Done, _Total, _Next) ->
+    %% a source without page starts cannot resume inside a page
+    unresumable;
+within(_Source, Start, Done, _Total, _Next) ->
+    encode_cont({page, Start, Done}).
+
+%% The source may drop what it pinned for a read that has ended.
+release(_Source, undefined) -> ok;
+release(#{module := Module, args := Args}, Start) ->
+    _ = code:ensure_loaded(Module),
+    case erlang:function_exported(Module, release, 2) of
+        true -> _ = Module:release(Args, Start), ok;
+        false -> ok
+    end.
+
 chunk_meta(undefined, Count, SourceMeta) ->
     #{has_more => false, count => Count, source => SourceMeta};
+chunk_meta(unresumable, Count, SourceMeta) ->
+    #{has_more => true, count => Count, source => SourceMeta};
 chunk_meta(Next, Count, SourceMeta) ->
     #{has_more => true, continuation => Next, count => Count,
       source => SourceMeta}.

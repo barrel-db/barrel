@@ -708,11 +708,15 @@ find(#{docdb := DbBin}, Query, Opts) ->
     end.
 
 %% @doc Fold BQL rows without materializing the full result.
-%% Fun(Row, Acc) -> {ok, Acc} | {stop, Acc}.
+%% Fun(Row, Acc) -> {ok, Acc} | {stop, Acc} | {stop_before, Acc}:
+%% `stop' consumes the row, `stop_before' does not, so a registered
+%% source's continuation resumes after or at it. Reading a registered
+%% source, one deadline bounds the whole call (`deadline', `timeout_ms'
+%% or the source's default); reaching it returns `{timeout, Acc, Meta}'.
 -spec query_fold(db(), binary() | string(), map(),
-                 fun((map(), term()) -> {ok, term()} | {stop, term()}),
+                 fun((map(), term()) -> {ok, term()} | {stop, term()} | {stop_before, term()}),
                  term()) ->
-    {ok, term(), map()} | {error, term()}.
+    {ok, term(), map()} | {timeout, term(), map()} | {error, term()}.
 query_fold(Db, Bql, Opts, Fun, Acc) ->
     case compile_bql(Bql, Opts) of
         {ok, Plan} ->

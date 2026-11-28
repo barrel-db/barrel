@@ -16,7 +16,7 @@
 
 -export([view_id/2, state_key/1, read_state/2, read_state/3, state_op/2]).
 -export([doc_ops/6, reverse_keys/3, generation_ranges/2]).
--export([query/6, bounds_for/2, resume_key/2]).
+-export([query/6, bounds_for/2, resume_key/2, reduce_mode/2]).
 
 -define(MAX_LIMIT, 10000).
 -define(DEFAULT_LIMIT, 100).
@@ -198,12 +198,14 @@ query(Store, Snap, V, G, View, Opts) ->
                 true -> {ok, [], Base};
                 false ->
                     Ctx = #{prefix => Prefix, now => Now, limit => Limit,
-                            scan => maps:get(max_scan, Opts, ?DEFAULT_SCAN)},
+                            scan => maps:get(max_scan, Opts, ?DEFAULT_SCAN),
+                            deadline => maps:get(deadline, Opts, infinity)},
                     Result = case Reduce of
                         false -> read_rows(Store, Start, PHigh, Ctx, Snap);
-                        {true, Fun, Level} ->
+                        {true, Fun0, Level} ->
+                            Fun = reducer(Fun0, Opts),
                             read_groups(Store, Start, PHigh, Ctx#{fn => Fun, level => Level},
-                                        Group0, Snap)
+                                        resumed(Fun, Group0, Pos), Snap)
                     end,
                     case Result of
                         {ok, Rows, Meta} -> {ok, Rows, maps:merge(Base, Meta)};
@@ -211,6 +213,19 @@ query(Store, Snap, V, G, View, Opts) ->
                     end
             end
     end.
+
+%% A Wasm reducer is run through the caller's `reducer' function, which
+%% holds the module, slot and deadline.
+reducer(#{module := _} = Spec, #{reducer := R}) -> {wasm, R#{spec => Spec}};
+reducer(#{module := _}, _Opts) -> error(no_reducer_runtime);
+reducer(Builtin, _Opts) -> Builtin.
+
+%% A group carried in a position: a built-in total, or a Wasm partial
+%% that covers the group up to the position's key.
+resumed({wasm, R}, {GKey, {partial, P}}, #{after_key := K}) ->
+    {GKey, barrel_design_reduce:resume(R, P, K)};
+resumed(_Fun, Group, _Pos) ->
+    Group.
 
 %% The first key a position resumes at: `start' is inclusive, `after'
 %% the byte successor of a key (the key followed by 0).
@@ -232,9 +247,25 @@ reduce_mode(#{reduce := R}, Opts) ->
     end.
 
 read_rows(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
-                                 scan := Scan}, Snap) ->
+                                 scan := Scan, deadline := Deadline}, Snap) ->
     PLen = byte_size(Prefix),
-    Fold = fun(K, Val, {Scanned, N, Acc, _Last}) ->
+    %% the deadline is checked from the second row on: every call moves
+    Fold = fun(K, Val, {Scanned, N, Acc, Last} = A) ->
+        case Last =/= undefined andalso past(Deadline) of
+            true -> {stop, {Scanned, N, Acc, Last, deadline}};
+            false -> row_step(K, Val, A, PLen, Now, Limit, Scan)
+        end
+    end,
+    case barrel_design_store:fold(Store, Start, Upper, Fold, {0, 0, [], undefined}, Snap) of
+        {_, _, Rows, Last, deadline} ->
+            {ok, lists:reverse(Rows), #{next => #{after_key => Last}, timeout => true}};
+        {_, _, Rows, Last, stopped} ->
+            {ok, lists:reverse(Rows), #{next => #{after_key => Last}}};
+        {_, _, Rows, _Last} ->
+            {ok, lists:reverse(Rows), #{}}
+    end.
+
+row_step(K, Val, {Scanned, N, Acc, _Last}, PLen, Now, Limit, Scan) ->
         Scanned1 = Scanned + 1,
         {N1, Acc1} = case binary_to_term(Val) of
             {_, Exp} when is_integer(Exp), Exp > 0, Exp =< Now ->
@@ -247,75 +278,160 @@ read_rows(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
         case N1 >= Limit orelse Scanned1 >= Scan of
             true -> {stop, {Scanned1, N1, Acc1, K, stopped}};
             false -> {ok, {Scanned1, N1, Acc1, K}}
-        end
-    end,
-    case barrel_design_store:fold(Store, Start, Upper, Fold, {0, 0, [], undefined}, Snap) of
-        {_, _, Rows, Last, stopped} ->
-            {ok, lists:reverse(Rows), #{next => #{after_key => Last}}};
-        {_, _, Rows, _Last} ->
-            {ok, lists:reverse(Rows), #{}}
-    end.
+        end.
 
-%% Groups are emitted only when complete. A call that reaches its scan
-%% budget inside a group carries the partial total in its next position.
+past(infinity) -> false;
+past(Deadline) -> erlang:monotonic_time(millisecond) >= Deadline.
+
+%% Groups are emitted only when complete, each with its final value. A
+%% call that reaches its scan budget inside a group carries the partial
+%% total in its next position (a Wasm reducer first combines it into one
+%% partial); one that reaches its deadline carries what it has without a
+%% guest call: a built-in total, or a Wasm partial and the key it covers
+%% up to, else it resumes at the group's first row.
 read_groups(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
-                                   scan := Scan, fn := Fn, level := Level}, Group0, Snap) ->
+                                   scan := Scan, fn := Fn, level := Level,
+                                   deadline := Deadline}, Group0, Snap) ->
     PLen = byte_size(Prefix),
-    Fold = fun(K, Val, {Scanned, Out, NOut, Group, _Last}) ->
-        Scanned1 = Scanned + 1,
-        case binary_to_term(Val) of
-            {_, Exp} when is_integer(Exp), Exp > 0, Exp =< Now ->
-                case Scanned1 >= Scan of
-                    true -> {stop, {Scanned1, Out, NOut, Group, K, scan}};
-                    false -> {ok, {Scanned1, Out, NOut, Group, K}}
-                end;
-            {Value, _} ->
-                <<_:PLen/binary, Rest/binary>> = K,
-                {Key, _Id} = split_row(Rest),
-                GKey = group_key(Key, Level),
-                {Out1, NOut1, Group1} = case Group of
-                    {GKey, Acc} -> {Out, NOut, {GKey, step(Fn, Acc, Value)}};
-                    undefined -> {Out, NOut, {GKey, step(Fn, init(Fn), Value)}};
-                    {Done, Acc} -> {[{Done, Acc} | Out], NOut + 1, {GKey, step(Fn, init(Fn), Value)}}
-                end,
-                if
-                    NOut1 >= Limit -> {stop, {Scanned1, Out1, NOut1, Group1, K, row_started}};
-                    Scanned1 >= Scan -> {stop, {Scanned1, Out1, NOut1, Group1, K, scan}};
-                    true -> {ok, {Scanned1, Out1, NOut1, Group1, K}}
-                end
+    Fold = fun(K, Val, {Scanned, Out, NOut, Group, Last} = A) ->
+        case Last =/= undefined andalso past(Deadline) of
+            true -> {stop, {Scanned, Out, NOut, Group, Last, deadline}};
+            false -> group_step(K, Val, A, PLen, Now, Limit, Scan, Fn, Level)
         end
     end,
-    case barrel_design_store:fold(Store, Start, Upper, Fold, {0, [], 0, Group0, undefined}, Snap) of
+    try barrel_design_store:fold(Store, Start, Upper, Fold, {0, [], 0, Group0, undefined}, Snap) of
         {_, Out, _, Group, _Last} ->
             %% the range ended: the open group is complete
-            All = lists:reverse(case Group of undefined -> Out; _ -> [Group | Out] end),
-            finish_groups(All, #{});
+            case complete(Fn, Group) of
+                {ok, Done} -> groups(lists:reverse(Done ++ Out), #{});
+                {deadline, _} -> deadline_stop(Fn, Out, Group, undefined);
+                {error, _} = E -> E
+            end;
         {_, Out, _, _Open, K, row_started} ->
             %% Limit groups done; the row at K began the next group, so
             %% the next call starts at K itself
-            finish_groups(lists:reverse(Out), #{next => #{start => K}});
+            groups(lists:reverse(Out), #{next => #{start => K}});
         {_, Out, _, Group, K, scan} ->
-            finish_groups(lists:reverse(Out), #{next => #{after_key => K, group => Group}})
-    end.
-
-finish_groups(Groups, Meta) ->
-    try
-        {ok, [#{key => K, value => final(Acc)} || {K, Acc} <- Groups], Meta}
+            case scan_carry(Fn, Group) of
+                {ok, Carried} ->
+                    groups(lists:reverse(Out), #{next => #{after_key => K, group => Carried}});
+                {deadline, _} -> deadline_stop(Fn, Out, Group, K);
+                {error, _} = E -> E
+            end;
+        {_, Out, _, Group, K, deadline} ->
+            deadline_stop(Fn, Out, Group, K);
+        {_, _Out, _, {GKey, _}, _K, {error, Why}} ->
+            {error, {reduce_failed, GKey, Why}}
     catch
         throw:{sum_overflow, _} = E -> {error, E}
     end.
+
+group_step(K, Val, {Scanned, Out, NOut, Group, Last}, PLen, Now, Limit, Scan, Fn, Level) ->
+    Scanned1 = Scanned + 1,
+    case binary_to_term(Val) of
+        {_, Exp} when is_integer(Exp), Exp > 0, Exp =< Now ->
+            case Scanned1 >= Scan of
+                true -> {stop, {Scanned1, Out, NOut, Group, K, scan}};
+                false -> {ok, {Scanned1, Out, NOut, Group, K}}
+            end;
+        {Value, _} ->
+            <<_:PLen/binary, Rest/binary>> = K,
+            {Key, _Id} = split_row(Rest),
+            GKey = group_key(Key, Level),
+            Opened = case Group of
+                {GKey, Acc} -> {same, Out, NOut, Acc};
+                undefined -> {new, Out, NOut};
+                {_Done, _} = Prev ->
+                    case complete(Fn, Prev) of
+                        {ok, Done} -> {new, Done ++ Out, NOut + 1};
+                        {deadline, _} -> {deadline, Prev};
+                        {error, Why} -> {error, Prev, Why}
+                    end
+            end,
+            case Opened of
+                {deadline, Prev1} ->
+                    {stop, {Scanned, Out, NOut, Prev1, Last, deadline}};
+                {error, Prev1, Why1} ->
+                    {stop, {Scanned, Out, NOut, Prev1, Last, {error, Why1}}};
+                {new, Out1, NOut1} when NOut1 >= Limit ->
+                    {stop, {Scanned1, Out1, NOut1, undefined, K, row_started}};
+                {new, Out1, NOut1} ->
+                    add(Fn, GKey, init(Fn, K), Value, K, Last, Scanned1, Out1, NOut1, Scan);
+                {same, Out1, NOut1, Acc1} ->
+                    add(Fn, GKey, Acc1, Value, K, Last, Scanned1, Out1, NOut1, Scan)
+            end
+    end.
+
+%% Only a Wasm step can stop at the deadline (its guest call ran out of
+%% time): the row was not folded in, and the stop carries the state as
+%% it was before it.
+add(Fn, GKey, Acc, Value, K, Last, Scanned1, Out, NOut, Scan) ->
+    case step(Fn, Acc, Value, K) of
+        {ok, Acc1} when Scanned1 >= Scan -> {stop, {Scanned1, Out, NOut, {GKey, Acc1}, K, scan}};
+        {ok, Acc1} -> {ok, {Scanned1, Out, NOut, {GKey, Acc1}, K}};
+        {deadline, Acc1} -> {stop, {Scanned1 - 1, Out, NOut, {GKey, Acc1}, Last, deadline}};
+        {error, Why} -> {stop, {Scanned1, Out, NOut, {GKey, Acc}, K, {error, Why}}}
+    end.
+
+%% A completed group, as a one-element list of `{GKey, Value}'.
+complete(_Fn, undefined) -> {ok, []};
+complete({wasm, _}, {GKey, Acc}) ->
+    case barrel_design_reduce:finish(Acc) of
+        {ok, V} -> {ok, [{GKey, V}]};
+        {deadline, _} = D -> D;
+        {error, Why} -> {error, {reduce_failed, GKey, Why}}
+    end;
+complete(_Builtin, {GKey, Acc}) ->
+    {ok, [{GKey, final(Acc)}]}.
+
+scan_carry(_Fn, undefined) -> {ok, undefined};
+scan_carry({wasm, _}, {GKey, Acc}) ->
+    case barrel_design_reduce:checkpoint(Acc) of
+        {ok, {P, _K}} -> {ok, {GKey, {partial, P}}};
+        {deadline, _} = D -> D;
+        {error, Why} -> {error, {reduce_failed, GKey, Why}}
+    end;
+scan_carry(_Builtin, Group) ->
+    {ok, Group}.
+
+%% A deadline: the finished groups, and where to resume. A Wasm group
+%% resumes after the key its partial covers, else at its first row; a
+%% built-in one after the last row folded, with its total. Without an
+%% open group nothing needs carrying.
+deadline_stop({wasm, _}, Out, {GKey, Acc}, _Last) ->
+    Meta = #{timeout => true, open_group => GKey},
+    case {barrel_design_reduce:carry(Acc), Out} of
+        {{P, PK}, _} ->
+            groups(lists:reverse(Out), Meta#{next => #{after_key => PK, group => {GKey, {partial, P}}}});
+        {none, []} ->
+            %% nothing finished, nothing carried: no progress to resume from
+            groups([], Meta);
+        {none, _} ->
+            groups(lists:reverse(Out), Meta#{next => #{start => maps:get(first, Acc)}})
+    end;
+deadline_stop(_Fn, Out, undefined, Last) when is_binary(Last) ->
+    groups(lists:reverse(Out), #{next => #{after_key => Last}, timeout => true});
+deadline_stop(_Builtin, Out, Group, Last) when is_binary(Last) ->
+    groups(lists:reverse(Out), #{next => #{after_key => Last, group => Group}, timeout => true});
+deadline_stop(_Fn, Out, _Group, _Last) ->
+    groups(lists:reverse(Out), #{timeout => true}).
+
+groups(Groups, Meta) ->
+    {ok, [#{key => K, value => V} || {K, V} <- Groups], Meta}.
 
 group_key(Key, exact) -> Key;
 group_key(_Key, 0) -> null;
 group_key(Key, N) when is_list(Key) -> lists:sublist(Key, N);
 group_key(Key, _N) -> Key.
 
-init('_sum') -> {sum, 0};
-init('_count') -> {count, 0}.
+init('_sum', _K) -> {sum, 0};
+init('_count', _K) -> {count, 0};
+init({wasm, R}, K) -> barrel_design_reduce:new(R, K).
 
-step('_sum', {sum, S}, V) when is_integer(V) -> {sum, S + V};
-step('_sum', Acc, _V) -> Acc;
-step('_count', {count, N}, _V) -> {count, N + 1}.
+step('_sum', {sum, S}, V, _K) when is_integer(V) -> {ok, {sum, S + V}};
+step('_sum', Acc, _V, _K) -> {ok, Acc};
+step('_count', {count, N}, _V, _K) -> {ok, {count, N + 1}};
+step({wasm, _}, Acc, V, K) -> barrel_design_reduce:add(V, K, Acc).
 
 final({count, N}) -> N;
 final({sum, S}) when S >= ?I64_MIN, S =< ?I64_MAX -> S;

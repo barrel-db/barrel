@@ -5,6 +5,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- A query without `deadline_ms` no longer runs without limit when it reads a registered source such as a view: the source's own read timeout applies. A deadline reported in-band, and a stop at `max_rows`, now come with a continuation that resumes at the first row not sent.
+
 ## [1.16.1] - 2026-11-16
 
 ### Fixed

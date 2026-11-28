@@ -17,15 +17,28 @@
 %% <li>`emit(key, key_len, value, value_len)': stages one row. Key and
 %%     value are CBOR (integers, UTF-8 texts, booleans, null, arrays) and
 %%     must match the view's declared types.</li>
+%% <li>`input(dest, capacity) -> len': for a reducer, copies its batch,
+%%     a CBOR array of values (or of partials when rereducing), and
+%%     returns its length. A batch larger than the capacity traps.</li>
+%% <li>`output(ptr, len)': for a reducer, its result, CBOR of the
+%%     reducer's value type within `max_value_bytes', given exactly
+%%     once.</li>
 %% </ul>
+%% Every instance is given all four imports, because instantiation
+%% resolves them all; each call fixes its role. A map that calls `input'
+%% or `output', or a reducer that calls `field' or `emit', traps with
+%% `{import_not_allowed, Role, Name}'.
 -module(barrel_design_guest).
 
--export([run/4]).
+-export([run/4, reduce/5]).
 
 -define(SLOTS, '$barrel_design_slots').
 -define(ROWS, '$barrel_design_rows').
 -define(BUDGET, '$barrel_design_budget').
 -define(TYPES, '$barrel_design_types').
+-define(ROLE, '$barrel_design_role').
+-define(INPUT, '$barrel_design_input').
+-define(OUTPUT, '$barrel_design_output').
 -define(I64_MIN, -(1 bsl 63)).
 -define(I64_MAX, (1 bsl 63) - 1).
 
@@ -131,12 +144,11 @@ map_doc(Module, #{export := Export, fields := Fields, key := Key, value := Value
     put(?ROWS, []),
     put(?BUDGET, {Rows, KeyBytes, ValueBytes}),
     put(?TYPES, {Key, Value}),
-    Imports = #{{<<"barrel_v1">>, <<"field">>} => fun field/2,
-                {<<"barrel_v1">>, <<"emit">>} => fun emit/2},
+    put(?ROLE, map),
     Limits = #{fuel => Fuel, max_depth => Depth, max_host_calls => Calls,
                max_memory_pages => Pages},
     barrel_design_stats:bump(guest_calls),
-    Result = instantiate_and_call(Module, Imports, Limits, Export),
+    Result = instantiate_and_call(Module, imports(), Limits, Export),
     case Result of
         {ok, _} -> ok;
         {error, _} -> barrel_design_stats:bump(guest_errors)
@@ -156,8 +168,94 @@ instantiate_and_call(Module, Imports, Limits, Export) ->
         {error, E} ->
             {error, classify(E)}
     after
-        erase(?SLOTS), erase(?ROWS), erase(?BUDGET), erase(?TYPES)
+        erase(?SLOTS), erase(?ROWS), erase(?BUDGET), erase(?TYPES), erase(?ROLE)
     end.
+
+imports() ->
+    #{{<<"barrel_v1">>, <<"field">>} => fun field/2,
+      {<<"barrel_v1">>, <<"emit">>} => fun emit/2,
+      {<<"barrel_v1">>, <<"input">>} => fun input/2,
+      {<<"barrel_v1">>, <<"output">>} => fun output/2}.
+
+%%====================================================================
+%% Reducers
+%%====================================================================
+
+%% @doc Run a reducer once over `Batch': values (`rereduce' false) or
+%% partials (true). Spec: `export', `value' (the reducer's value spec)
+%% and the view's `limits'. Opts: the caller's `slot' (required) and an
+%% optional absolute `deadline' (monotonic milliseconds) that shortens
+%% the call's own `timeout_ms'. Returns the reducer's output or why it
+%% failed; the instance is fresh and destroyed after the call.
+-spec reduce(term(), map(), [term()], boolean(), map()) -> {ok, term()} | {error, term()}.
+reduce(Module, #{limits := #{timeout_ms := T0, max_heap_words := Heap}} = Spec, Batch, Rereduce,
+       #{slot := Slot} = Opts) ->
+    Timeout = case maps:get(deadline, Opts, infinity) of
+        infinity -> T0;
+        D -> max(0, min(T0, D - erlang:monotonic_time(millisecond)))
+    end,
+    Ref = make_ref(),
+    Parent = self(),
+    {Job, Mon} = spawn_opt(fun() -> reduce_job(Parent, Ref, Module, Spec, Batch, Rereduce) end,
+                           [monitor, {message_queue_data, off_heap},
+                            {max_heap_size, #{size => Heap, kill => true, error_logger => false}}]),
+    ok = barrel_design_slots:bind(Slot, Job),
+    Job ! {Ref, go},
+    receive
+        {Ref, result, Result} ->
+            receive {'DOWN', Mon, process, Job, _} -> ok end,
+            Result;
+        {'DOWN', Mon, process, Job, Reason} ->
+            {error, {worker_died, died(Reason)}}
+    after Timeout ->
+        exit(Job, kill),
+        receive {'DOWN', Mon, process, Job, _} -> ok end,
+        receive {Ref, result, _} -> ok after 0 -> ok end,
+        {error, timeout}
+    end;
+reduce(_Module, _Spec, _Batch, _Rereduce, _Opts) ->
+    error(no_slot).
+
+reduce_job(Parent, Ref, Module, #{export := Export, value := Value, limits := L}, Batch, Rereduce) ->
+    PMon = erlang:monitor(process, Parent),
+    receive
+        {Ref, go} -> ok;
+        {'DOWN', PMon, process, Parent, _} -> exit(normal)
+    end,
+    #{fuel := Fuel, max_depth := Depth, max_host_calls := Calls,
+      max_memory_pages := Pages, max_value_bytes := ValueBytes} = L,
+    put(?ROLE, reduce),
+    put(?INPUT, barrel_docdb_codec_cbor:encode_wire(Batch)),
+    put(?OUTPUT, none),
+    put(?TYPES, {none, Value}),
+    put(?BUDGET, {0, 0, ValueBytes}),
+    Limits = #{fuel => Fuel, max_depth => Depth, max_host_calls => Calls,
+               max_memory_pages => Pages},
+    barrel_design_stats:bump(guest_calls),
+    Flag = case Rereduce of true -> 1; false -> 0 end,
+    Result = try wasm:instantiate(Module, imports(), Limits) of
+        {ok, Inst} ->
+            try wasm:call(Inst, Export, [Flag]) of
+                {ok, []} ->
+                    case get(?OUTPUT) of
+                        {value, V} -> {ok, V};
+                        none -> {error, no_output}
+                    end;
+                {ok, _} -> {error, unexpected_results};
+                {error, E} -> {error, classify(E)}
+            after
+                wasm:destroy(Inst)
+            end;
+        {error, E} ->
+            {error, classify(E)}
+    after
+        erase(?ROLE), erase(?INPUT), erase(?OUTPUT), erase(?TYPES), erase(?BUDGET)
+    end,
+    case Result of
+        {ok, _} -> ok;
+        {error, _} -> barrel_design_stats:bump(guest_errors)
+    end,
+    Parent ! {Ref, result, Result}.
 
 classify(#{kind := host_error, ctx := #{reason := Reason}}) -> Reason;
 classify(#{kind := Kind}) -> Kind.
@@ -166,7 +264,13 @@ classify(#{kind := Kind}) -> Kind.
 %% Imports
 %%====================================================================
 
-field(Ctx, [Slot, Ptr, Cap]) ->
+field(Ctx, Args) ->
+    case get(?ROLE) of
+        map -> field_(Ctx, Args);
+        Role -> {trap, {import_not_allowed, Role, field}}
+    end.
+
+field_(Ctx, [Slot, Ptr, Cap]) ->
     Slots = get(?SLOTS),
     case Slot >= 0 andalso Slot < tuple_size(Slots) of
         false ->
@@ -185,7 +289,13 @@ field(Ctx, [Slot, Ptr, Cap]) ->
             end
     end.
 
-emit(Ctx, [KP, KL0, VP, VL0]) ->
+emit(Ctx, Args) ->
+    case get(?ROLE) of
+        map -> emit_(Ctx, Args);
+        Role -> {trap, {import_not_allowed, Role, emit}}
+    end.
+
+emit_(Ctx, [KP, KL0, VP, VL0]) ->
     {RowsLeft, MaxKey, MaxValue} = get(?BUDGET),
     KL = KL0 band 16#FFFFFFFF,
     VL = VL0 band 16#FFFFFFFF,
@@ -215,6 +325,52 @@ stage(KBin, VBin, RowsLeft, MaxKey, MaxValue) ->
             end;
         _ ->
             {trap, invalid_cbor}
+    end.
+
+input(Ctx, [Ptr, Cap]) ->
+    case get(?ROLE) of
+        reduce ->
+            Bin = get(?INPUT),
+            case byte_size(Bin) > (Cap band 16#FFFFFFFF) of
+                true -> {trap, input_capacity};
+                false ->
+                    case wasm:write_memory(Ctx, Ptr band 16#FFFFFFFF, Bin) of
+                        ok -> {ok, [byte_size(Bin)]};
+                        {error, _} -> {trap, out_of_bounds}
+                    end
+            end;
+        Role ->
+            {trap, {import_not_allowed, Role, input}}
+    end.
+
+output(Ctx, [Ptr, Len0]) ->
+    case {get(?ROLE), get(?OUTPUT)} of
+        {reduce, none} ->
+            {_, _, MaxValue} = get(?BUDGET),
+            Len = Len0 band 16#FFFFFFFF,
+            case Len > MaxValue of
+                true -> {trap, value_too_large};
+                false ->
+                    case wasm:read_memory(Ctx, Ptr band 16#FFFFFFFF, Len) of
+                        {ok, Bin} ->
+                            {none, #{type := T}} = get(?TYPES),
+                            case barrel_design_cbor:decode(Bin) of
+                                {ok, V} ->
+                                    case type_ok(T, V) of
+                                        true -> put(?OUTPUT, {value, V}), {ok, []};
+                                        false -> {trap, invalid_output}
+                                    end;
+                                {error, _} ->
+                                    {trap, invalid_cbor}
+                            end;
+                        {error, _} ->
+                            {trap, out_of_bounds}
+                    end
+            end;
+        {reduce, {value, _}} ->
+            {trap, output_twice};
+        {Role, _} ->
+            {trap, {import_not_allowed, Role, output}}
     end.
 
 key_ok({array, Comps}, Key) when is_list(Key), length(Key) =:= length(Comps) ->

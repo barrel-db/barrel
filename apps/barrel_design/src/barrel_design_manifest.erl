@@ -3,16 +3,18 @@
 %% A design is plain data: a name, a version and named views. A view
 %% selects documents with a BQL predicate, builds rows with either a
 %% native projection (key and value paths) or a Wasm map, and may total
-%% them with `_sum' or `_count'. Keys of the input may be atoms or
+%% them with `_sum', `_count' or a Wasm reducer run at read time
+%% (`#{module, export, value}'). Keys of the input may be atoms or
 %% binaries, so a manifest read from JSON normalizes the same way.
 %%
-%% The signature of a view hashes everything that changes its rows:
-%% selector, key and value specs, reducer, map module digest, ABI,
-%% export, fields, limits and the key encoding version. Titles do not
-%% count, so a caption edit keeps the index.
+%% The signature of a view hashes its selector, key and value specs,
+%% reducer, map module digest, ABI, export, fields, the limits that
+%% bound a map and the key encoding version. Titles, `build' and the
+%% read-time limits do not count, so a caption edit keeps the index and
+%% a view stored by an earlier release keeps its signature.
 -module(barrel_design_manifest).
 
--export([normalize/1, signature/1, modules/1, default_limits/0]).
+-export([normalize/1, signature/1, modules/1, view_modules/1, default_limits/0]).
 -export([selector/1, selected/2]).
 
 -define(NAME_MAX, 64).
@@ -33,8 +35,17 @@
     {max_rows, 16, 1, 1024},
     {max_key_bytes, 512, 1, 1024},
     {max_value_bytes, 256, 1, 4096},
-    {max_field_bytes, 4096, 1, 65536}
+    {max_field_bytes, 4096, 1, 65536},
+    %% read time: a Wasm reducer's batches, and one read's deadline
+    {max_reduce_values, 64, 2, 1024},
+    {max_reduce_bytes, 16384, 32, 65536},
+    {read_timeout_ms, 5000, 1, 60000}
 ]).
+
+%% The limits a view's rows depend on, hashed into its signature.
+-define(MAP_LIMITS, [fuel, timeout_ms, max_memory_pages, max_depth, max_heap_words,
+                     max_host_calls, max_rows, max_key_bytes, max_value_bytes,
+                     max_field_bytes]).
 
 -type design() :: #{name := binary(), version := pos_integer(),
                     views := #{binary() => view()}, title => binary()}.
@@ -88,9 +99,12 @@ view(Name, View) when is_map(View) ->
     Map = map_spec(Name, maps:get(map, V, native)),
     Key = key_spec(Name, Map, get(key, V)),
     Value = value_spec(Name, Map, maps:get(value, V, undefined)),
-    Reduce = reduce(Name, maps:get(reduce, V, none)),
+    Reduce = reduce(Name, Map, maps:get(reduce, V, none)),
     check_reduce(Name, Reduce, Value),
     Limits = limits(Name, maps:get(limits, V, #{})),
+    %% two partials always fit one rereduce call
+    #{max_reduce_bytes := RB, max_value_bytes := VB} = Limits,
+    RB >= 2 * VB + 16 orelse throw({invalid_limit, Name, max_reduce_bytes, RB}),
     Base = #{select => Select, map => Map, key => Key, value => Value,
              reduce => Reduce, limits => Limits, build => build(Name, maps:get(build, V, eager))},
     case maps:find(title, V) of
@@ -200,10 +214,27 @@ build(_Name, B) when B =:= eager; B =:= <<"eager">> -> eager;
 build(_Name, B) when B =:= on_first_read; B =:= <<"on_first_read">> -> on_first_read;
 build(Name, B) -> throw({invalid_build, Name, B}).
 
-reduce(_Name, R) when R =:= none; R =:= <<"none">> -> none;
-reduce(_Name, R) when R =:= '_sum'; R =:= <<"_sum">> -> '_sum';
-reduce(_Name, R) when R =:= '_count'; R =:= <<"_count">> -> '_count';
-reduce(Name, R) -> throw({invalid_reduce, Name, R}).
+reduce(_Name, _Map, R) when R =:= none; R =:= <<"none">> -> none;
+reduce(_Name, _Map, R) when R =:= '_sum'; R =:= <<"_sum">> -> '_sum';
+reduce(_Name, _Map, R) when R =:= '_count'; R =:= <<"_count">> -> '_count';
+reduce(Name, Map, R) when is_map(R) ->
+    %% a Wasm reducer: by default the map's own module
+    M = keys(R, [module, export, value]),
+    Digest = case {maps:find(module, M), Map} of
+        {{ok, D}, _} -> digest(Name, D);
+        {error, #{module := D}} -> D;
+        {error, native} -> throw({reducer_needs_module, Name})
+    end,
+    Export = case maps:get(export, M, <<"reduce">>) of
+        E when is_binary(E), byte_size(E) >= 1, byte_size(E) =< 64 -> E;
+        E -> throw({invalid_export, Name, E})
+    end,
+    Value = case maps:get(value, M, #{type => any}) of
+        V when is_map(V) -> #{type => value_type(Name, maps:get(type, keys(V, [type, title]), any))};
+        V -> throw({invalid_value, Name, V})
+    end,
+    #{module => Digest, export => Export, value => Value};
+reduce(Name, _Map, R) -> throw({invalid_reduce, Name, R}).
 
 check_reduce(Name, '_sum', #{type := T}) when T =/= i64 ->
     throw({sum_needs_i64_value, Name});
@@ -237,7 +268,7 @@ signature(View) ->
                  key => untitled(maps:get(key, View)),
                  value => maps:remove(title, maps:get(value, View)),
                  reduce => maps:get(reduce, View),
-                 limits => maps:get(limits, View),
+                 limits => maps:with(?MAP_LIMITS, maps:get(limits, View)),
                  key_encoding => barrel_design_key:version()},
     crypto:hash(sha256, barrel_docdb_codec_cbor:encode_cbor(canonical(Semantic))).
 
@@ -259,7 +290,12 @@ canonical_key(K) when is_binary(K) -> K.
 %% @doc Module digests the design's views reference.
 -spec modules(design()) -> [binary()].
 modules(#{views := Views}) ->
-    lists:usort([D || #{map := #{module := D}} <- maps:values(Views)]).
+    lists:usort(lists:append([view_modules(V) || V <- maps:values(Views)])).
+
+%% @doc The modules one view runs: its map's and its reducer's.
+-spec view_modules(view()) -> [binary()].
+view_modules(View) ->
+    lists:usort([D || #{module := D} <- [maps:get(map, View), maps:get(reduce, View)]]).
 
 %%====================================================================
 %% Selectors
