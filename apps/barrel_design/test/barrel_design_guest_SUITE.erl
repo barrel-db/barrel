@@ -132,7 +132,7 @@ deadline_kills(_Config) ->
     Spec = with_limits((spec(scalar))#{fields => []}, #{fuel => 10000000, timeout_ms => 20}),
     T0 = erlang:monotonic_time(millisecond),
     ?assertEqual([{error, timeout}, {error, timeout}],
-                 barrel_design_guest:run(M, Spec, [#{}, #{}], #{retries => 0})),
+                 run(M, Spec, [#{}, #{}])),
     ?assert(erlang:monotonic_time(millisecond) - T0 < 1000),
     %% the engine frees a killed job's pages when it sees the exit
     ok = wait_until(fun() -> pages_in_use() =:= Before end, 2000),
@@ -284,7 +284,9 @@ spec(fanout) ->
 with_limits(#{limits := L} = Spec, More) -> Spec#{limits := maps:merge(L, More)}.
 
 run(Module, Spec, Docs) ->
-    barrel_design_guest:run(Module, Spec, Docs, #{retries => 0}).
+    barrel_design_slots:with(<<"guest">>, infinity, fun(Slot) ->
+        barrel_design_guest:run(Module, Spec, Docs, #{retries => 0, slot => Slot})
+    end).
 
 guest(Name) ->
     {ok, Bin} = file:read_file(filename:join(guests_dir(), Name)),

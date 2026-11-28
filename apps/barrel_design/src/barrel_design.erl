@@ -8,13 +8,16 @@
 
 -export([install/3, uninstall/2, list/1, module/1]).
 -export([query/3, release_cursor/2, refresh/2, refresh/3, rebuild/2, status/2]).
--export([preview/3]).
+-export([preview/3, preview/4]).
 
 -define(DEFAULT_TIMEOUT, 1000).
 
 -type view_ref() :: {Design :: binary(), View :: binary()}.
 -type checkpoint() :: #{instance_id := binary(), last_seq := binary()}.
 -export_type([view_ref/0, checkpoint/0]).
+
+%% Previews count against the node's guest budget under this name.
+-define(PREVIEW, <<"_preview">>).
 
 %%====================================================================
 %% Designs
@@ -448,7 +451,14 @@ deadline(Opts) ->
 %% document, its rows, its error or that the selector skipped it.
 -spec preview({wat, binary() | string()} | {wasm, binary()}, map(), [map()]) ->
     {ok, [map()]} | {error, term()}.
-preview(Source, View, Docs) when is_map(View), is_list(Docs) ->
+preview(Source, View, Docs) ->
+    preview(Source, View, Docs, #{}).
+
+%% @doc preview/3 with options: `timeout_ms' (default 5000) bounds the
+%% wait for a guest slot, which previews share with indexing and reads.
+-spec preview({wat, binary() | string()} | {wasm, binary()}, map(), [map()], map()) ->
+    {ok, [map()]} | {error, term()}.
+preview(Source, View, Docs, Opts) when is_map(View), is_list(Docs), is_map(Opts) ->
     case preview_module(Source) of
         {ok, Module, Digest} ->
             Map = maps:get(map, View, maps:get(<<"map">>, View, #{})),
@@ -456,7 +466,8 @@ preview(Source, View, Docs) when is_map(View), is_list(Docs) ->
                        views => #{<<"preview">> =>
                                       maps:remove(<<"map">>, View#{map => Map#{module => Digest}})}},
             case barrel_design_manifest:normalize(Design) of
-                {ok, #{views := #{<<"preview">> := V}}} -> preview_run(Module, V, Docs);
+                {ok, #{views := #{<<"preview">> := V}}} ->
+                    preview_run(Module, V, Docs, deadline(Opts#{timeout_ms => maps:get(timeout_ms, Opts, 5000)}));
                 {error, _} = Error -> Error
             end;
         {error, _} = Error ->
@@ -475,17 +486,23 @@ preview_module(Source) ->
             Error
     end.
 
-preview_run(Module, #{map := #{export := Export} = Map, limits := Limits} = View, Docs) ->
+preview_run(Module, #{map := #{export := Export} = Map, limits := Limits} = View, Docs, Deadline) ->
     case barrel_design_module:check(Module, preview, #{export => Export,
                                                        max_memory_pages => maps:get(max_memory_pages, Limits)}) of
         {ok, _} ->
             {ok, Sel} = barrel_design_manifest:selector(maps:get(select, View)),
             Spec = guest_spec(View),
             Selected = [D || D <- Docs, barrel_design_manifest:selected(Sel, D)],
-            Results = maps:from_list(lists:zip([id(D) || D <- Selected],
-                                               barrel_design_guest:run(Module, Spec, Selected, #{}))),
             _ = Map,
-            {ok, [preview_row(id(D), maps:find(id(D), Results)) || D <- Docs]};
+            case barrel_design_slots:with(?PREVIEW, Deadline, fun(Slot) ->
+                     barrel_design_guest:run(Module, Spec, Selected, #{slot => Slot})
+                 end) of
+                {error, timeout} ->
+                    {error, timeout};
+                Mapped ->
+                    Results = maps:from_list(lists:zip([id(D) || D <- Selected], Mapped)),
+                    {ok, [preview_row(id(D), maps:find(id(D), Results)) || D <- Docs]}
+            end;
         {error, _} = Error ->
             Error
     end.

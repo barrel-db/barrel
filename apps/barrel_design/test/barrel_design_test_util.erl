@@ -68,7 +68,9 @@ recompute(Db, #{select := Select} = View, Module) ->
         #{map := #{export := E, fields := F}} ->
             Spec = #{export => E, fields => F, key => maps:get(key, View),
                      value => maps:get(value, View), limits => maps:get(limits, View)},
-            barrel_design_guest:run(Module, Spec, Selected, #{})
+            barrel_design_slots:with(<<"recompute">>, infinity, fun(Slot) ->
+                barrel_design_guest:run(Module, Spec, Selected, #{slot => Slot})
+            end)
     end,
     Rows = lists:append([[{barrel_design_key:encode(K), barrel_design_key:encode(Id), Ord,
                            #{id => Id, key => K, value => V}}
