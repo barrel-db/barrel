@@ -21,7 +21,7 @@
     new/1,
     add/3,
     remove/2,
-    search/3,
+    search/3, search/4,
     search_with_metrics/3,
     get_vector/2,
     encode/2,
@@ -360,15 +360,24 @@ search(Index, Query, K) ->
     {Results, _Metrics} = search_with_metrics(Index, Query, K),
     Results.
 
+%% Translate posting IDs only when the caller supplies a scope.
+search(Index, Query, K, Eligible) ->
+    Accept = fun(IntId) -> Eligible(get_doc_string_id(Index, IntId)) end,
+    {Results, _} = search_with_metrics(Index, Query, K, Accept),
+    Results.
+
 %% @doc Search the index and return metrics for debugging/tuning
 %% Returns {Results, Metrics} where Metrics includes block skip statistics
 -spec search_with_metrics(bm25_disk_index(), binary(), pos_integer()) ->
     {[{binary(), float()}], map()}.
-search_with_metrics(#bm25_disk_index{total_docs = 0}, _Query, _K) ->
+search_with_metrics(Index, Query, K) ->
+    search_with_metrics(Index, Query, K, all).
+
+search_with_metrics(#bm25_disk_index{total_docs = 0}, _Query, _K, _Accept) ->
     {[], #{blocks_total => 0, blocks_scanned => 0, blocks_skipped => 0}};
 search_with_metrics(#bm25_disk_index{config = Config, total_docs = N,
                                      total_tokens = TotalTokens} = Index,
-                    Query, K) ->
+                    Query, K, Accept) ->
     QueryTerms = maps:keys(count_terms(tokenize(Query, Config))),
     {TermIntIds, _} = get_term_int_ids(Index, QueryTerms),
     AvgDL = TotalTokens / N,
@@ -380,8 +389,12 @@ search_with_metrics(#bm25_disk_index{config = Config, total_docs = N,
             end
         end,
         lists:usort(maps:values(TermIntIds))),
-    HotScores = search_hot_layer(Index, Terms, AvgDL),
-    {Scores, DiskMetrics} = search_disk_layer(Index, Terms, AvgDL, K, HotScores),
+    Hot = search_hot_layer(Index, Terms, AvgDL),
+    HotScores = case Accept of
+        all -> Hot;
+        _ -> maps:filter(fun(Id, _) -> Accept(Id) end, Hot)
+    end,
+    {Scores, DiskMetrics} = search_disk_layer(Index, Terms, AvgDL, K, HotScores, Accept),
     TopK = top_k(Scores, K),
     Results = [{get_doc_string_id(Index, DocIntId), Score} || {DocIntId, Score} <- TopK],
     Metrics = DiskMetrics#{
@@ -985,7 +998,7 @@ search_hot_layer(#bm25_disk_index{config = #bm25_disk_config{k1 = K1, b = B},
 %% its bound plus the best other terms cannot reach the current k-th
 %% partial score (a lower bound of the final one), so top-k is exact.
 search_disk_layer(#bm25_disk_index{blockmax_index = BlockMax} = Index,
-                  Terms, AvgDL, K, Scores0) ->
+                  Terms, AvgDL, K, Scores0, Accept) ->
     TermBlocks0 = [{TermIntId, IDF, Blocks, IDF * max_bound(Blocks)}
                    || {TermIntId, IDF} <- Terms,
                       Blocks <- [maps:get(TermIntId, BlockMax, [])],
@@ -997,7 +1010,7 @@ search_disk_layer(#bm25_disk_index{blockmax_index = BlockMax} = Index,
         fun({TermIntId, IDF, Blocks, _}, {Acc, Sc, Sk}) ->
             Rest = lists:sum([M || {T, _, _, M} <- TermBlocks, T =/= TermIntId]),
             Threshold = kth_score(Acc, K),
-            process_blocks(Blocks, IDF, Rest, Threshold, AvgDL, Index, Acc, Sc, Sk)
+            process_blocks(Blocks, IDF, Rest, Threshold, AvgDL, Index, Acc, Sc, Sk, Accept)
         end,
         {Scores0, 0, 0}, TermBlocks),
     {Scores, #{blocks_total => TotalBlocks,
@@ -1016,30 +1029,34 @@ kth_score(Scores, K) when map_size(Scores) < K ->
 kth_score(Scores, K) ->
     lists:nth(K, lists:sort(fun(A, B) -> A >= B end, maps:values(Scores))).
 
-process_blocks([], _IDF, _Rest, _Threshold, _AvgDL, _Index, Acc, Sc, Sk) ->
+process_blocks([], _IDF, _Rest, _Threshold, _AvgDL, _Index, Acc, Sc, Sk, _Accept) ->
     {Acc, Sc, Sk};
 process_blocks([#{max_impact := Bound, offset := Offset, size := Size} | Blocks],
-               IDF, Rest, Threshold, AvgDL, Index, Acc, Sc, Sk) ->
+               IDF, Rest, Threshold, AvgDL, Index, Acc, Sc, Sk, Accept) ->
     case IDF * Bound * ?BOUND_MARGIN + Rest < Threshold of
         true ->
-            process_blocks(Blocks, IDF, Rest, Threshold, AvgDL, Index, Acc, Sc, Sk + 1);
+            process_blocks(Blocks, IDF, Rest, Threshold, AvgDL, Index, Acc, Sc, Sk + 1, Accept);
         false ->
             {ok, Postings} = barrel_vectordb_bm25_disk_file:read_postings(
                                Index#bm25_disk_index.file_handle, Offset, Size),
-            Acc1 = score_postings(Postings, IDF, AvgDL, Index, Acc),
-            process_blocks(Blocks, IDF, Rest, Threshold, AvgDL, Index, Acc1, Sc + 1, Sk)
+            Acc1 = score_postings(Postings, IDF, AvgDL, Index, Acc, Accept),
+            process_blocks(Blocks, IDF, Rest, Threshold, AvgDL, Index, Acc1, Sc + 1, Sk, Accept)
     end.
 
 score_postings(Postings, IDF, AvgDL,
                #bm25_disk_index{config = #bm25_disk_config{k1 = K1, b = B},
                                 masked = Masked} = Index,
-               Acc0) ->
+               Acc0, Accept) ->
     lists:foldl(
         fun({DocIntId, _TF}, Acc) when is_map_key(DocIntId, Masked) ->
                 Acc;
            ({DocIntId, TF}, Acc) ->
-                S = term_score(TF, IDF, get_doc_length(Index, DocIntId), AvgDL, K1, B),
-                maps:update_with(DocIntId, fun(V) -> V + S end, S, Acc)
+                case Accept =:= all orelse Accept(DocIntId) of
+                    true ->
+                        S = term_score(TF, IDF, get_doc_length(Index, DocIntId), AvgDL, K1, B),
+                        maps:update_with(DocIntId, fun(V) -> V + S end, S, Acc);
+                    false -> Acc
+                end
         end,
         Acc0, Postings).
 

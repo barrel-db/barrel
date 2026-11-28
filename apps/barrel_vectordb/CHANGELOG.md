@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A metadata filter now applies before the result limit in vector, keyword and hybrid searches. A closer or more frequent match outside the filter can no longer hide an eligible document.
+
 ## [2.6.0] - 2026-11-16
 
 ### Added
