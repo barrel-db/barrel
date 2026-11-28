@@ -5,8 +5,8 @@
 -module(barrel_design_slots_SUITE).
 
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
--export([one_job_node_wide/1, preview_wait_counts/1, cancellation_waits_for_job/1,
-         default_is_half_the_schedulers/1]).
+-export([one_job_node_wide/1, four_callers/1, preview_wait_counts/1,
+         cancellation_waits_for_job/1, default_is_half_the_schedulers/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -19,7 +19,7 @@
                  {[<<"line_cents">>], {array, i64}}]).
 
 all() ->
-    [one_job_node_wide, preview_wait_counts, cancellation_waits_for_job,
+    [one_job_node_wide, four_callers, preview_wait_counts, cancellation_waits_for_job,
      default_is_half_the_schedulers].
 
 init_per_suite(Config) ->
@@ -82,8 +82,9 @@ one_job_node_wide(_Config) ->
     View = #{select => ?SELECT, map => #{fields => ?FIELDS},
              key => [#{type => text, category => true}, #{type => text}],
              value => #{type => i64}},
-    {ok, Preview} = barrel_design:preview({wasm, Wasm}, View, [inv(I) || I <- lists:seq(1, 200)],
-                                          #{timeout_ms => 60000}),
+    {ok, #{docs := Preview}} = barrel_design:preview({wasm, Wasm}, View,
+                                                     [inv(I) || I <- lists:seq(1, 200)],
+                                                     #{timeout_ms => 60000}),
     ?assertEqual(200, length([ok || #{rows := [_]} <- Preview])),
     [ok = wait_caught_up(Db, ?V) || Db <- Dbs],
     {Held, Running} = stop_sampler(Sampler),
@@ -91,6 +92,43 @@ one_job_node_wide(_Config) ->
     #{peak_used := 1, peak_running := 1} = barrel_design_slots:info(),
     Want = lists:sum([I + 1 || I <- lists:seq(1, 600)]),
     [{ok, [#{value := Want}], _} = barrel_design:query(Db, ?V, #{}) || Db <- Dbs].
+
+%% Indexing in two databases, a read running a Wasm reducer and a
+%% preview, together under node_jobs => 1: never two guest jobs at once,
+%% and each finishes within its deadline.
+four_callers(_Config) ->
+    Wasm = guest("open_by_customer.wasm"),
+    D = crypto:hash(sha256, Wasm),
+    Wat = guest("reducers.wat"),
+    {ok, R, _} = barrel_design:module({wat, Wat}),
+    Dbs = [<<"sl_c">>, <<"sl_d">>],
+    [begin
+         {ok, _} = barrel_docdb:create_db(Db),
+         [{ok, _} | _] = barrel_docdb:put_docs(Db, [inv(I) || I <- lists:seq(1, 400)])
+     end || Db <- Dbs],
+    Reads = <<"sl_reads">>,
+    {ok, _} = barrel_docdb:create_db(Reads),
+    [{ok, _} | _] = barrel_docdb:put_docs(Reads, [inv(I) || I <- lists:seq(1, 300)]),
+    Reduced = barrel_design_test_util:design(<<"ar">>, 1, #{<<"open">> => #{
+        select => ?SELECT, key => #{path => [<<"customer">>], type => text},
+        value => #{path => [<<"status">>], type => text},
+        reduce => #{module => R, export => <<"count">>, value => #{type => i64}}}}),
+    {ok, _} = barrel_design:install(Reads, Reduced, #{R => {wat, Wat}}),
+    ok = wait_caught_up(Reads, ?V),
+    Sampler = sampler(),
+    [{ok, _} = barrel_design:install(Db, wasm_design(D), #{D => Wasm}) || Db <- Dbs],
+    Self = self(),
+    Reader = spawn_link(fun() ->
+        Self ! {read, barrel_design:query(Reads, ?V, #{group_level => exact, timeout_ms => 60000})}
+    end),
+    View = #{select => ?SELECT, map => #{fields => ?FIELDS},
+             key => [#{type => text, category => true}, #{type => text}],
+             value => #{type => i64}},
+    {ok, [_ | _]} = barrel_design:preview({wasm, Wasm}, View, [inv(I) || I <- lists:seq(1, 100)]),
+    receive {read, {ok, [_ | _], _}} -> ok after 60000 -> error({no_read, Reader}) end,
+    [ok = wait_caught_up(Db, ?V) || Db <- Dbs],
+    ?assertEqual({1, 1}, stop_sampler(Sampler)),
+    #{peak_used := 1, peak_running := 1} = barrel_design_slots:info().
 
 %% While the only slot is taken, a preview waits for it until its own
 %% deadline and no longer.

@@ -8,7 +8,10 @@
 -export([unknown_source/1, registry_rules/1, argument_errors/1,
          where_reapplied/1, pushdown_narrows/1, order_limit_projection/1,
          served_order_streams/1, chunked_reads/1, fold_reads/1,
-         sort_cap/1, subscribe_refused/1, unregister_hides/1]).
+         sort_cap/1, subscribe_refused/1, unregister_hides/1,
+         stop_consumes_row/1, stop_before_keeps_row/1, deadline_once_per_call/1,
+         resume_gets_fresh_budget/1, source_default_deadline/1, source_stops_at_deadline/1,
+         no_resume_without_streaming/1, release_after_read/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -19,7 +22,10 @@
 all() ->
     [unknown_source, registry_rules, argument_errors, where_reapplied,
      pushdown_narrows, order_limit_projection, served_order_streams,
-     chunked_reads, fold_reads, sort_cap, subscribe_refused, unregister_hides].
+     chunked_reads, fold_reads, sort_cap, subscribe_refused, unregister_hides,
+     stop_consumes_row, stop_before_keeps_row, deadline_once_per_call,
+     resume_gets_fresh_budget, source_default_deadline, source_stops_at_deadline,
+     no_resume_without_streaming, release_after_read].
 
 init_per_suite(Config) ->
     Dir = filename:join(?config(priv_dir, Config), "data"),
@@ -93,7 +99,7 @@ pushdown_narrows(_Config) ->
     {ok, Plain, _} = barrel_docdb:query(?DB, Bql("")),
     register(bql_test_source_probe, self()),
     {ok, Pushed, _} = barrel_docdb:query(?DB, Bql(", push => true")),
-    receive {source_run, #{where := [{path, [<<"n">>], 4}]}} -> ok
+    receive {source_run, {#{where := [{path, [<<"n">>], 4}]}, _}} -> ok
     after 1000 -> ct:fail(no_where_passed)
     end,
     ?assertEqual(Plain, Pushed),
@@ -153,9 +159,124 @@ unregister_hides(_Config) ->
     {error, {invalid_query, _, {unknown_table_function, <<"rows">>}}} =
         barrel_bql:compile(<<"SELECT * FROM rows(3) AS v">>).
 
+%% A fold that stops on a row with `stop' consumed it: the continuation
+%% resumes after it, inside the first page and inside the only page.
+stop_consumes_row(_Config) ->
+    [begin
+         {ok, Plan} = barrel_bql:compile(iolist_to_binary(
+             ["SELECT v.n AS n FROM rows(", integer_to_list(Total), ") AS v"])),
+         {ok, Seen, #{continuation := C}} = barrel_bql_exec:fold(
+             ?DB, Plan, #{chunk_size => 100},
+             fun(#{<<"n">> := 10}, Acc) -> {stop, [10 | Acc]};
+                (#{<<"n">> := N}, Acc) -> {ok, [N | Acc]} end, []),
+         ?assertEqual(lists:seq(1, 10), lists:reverse(Seen)),
+         {ok, Rest, _} = barrel_docdb:query(?DB, iolist_to_binary(
+             ["SELECT v.n AS n FROM rows(", integer_to_list(Total), ") AS v"]),
+             #{continuation => C, chunk_size => 1000}),
+         ?assertEqual(lists:seq(11, Total), [N || #{<<"n">> := N} <- Rest])
+     end || Total <- [250, 50]].
+
+%% `stop_before' did not deliver the row: the continuation resumes at it.
+stop_before_keeps_row(_Config) ->
+    [begin
+         Bql = iolist_to_binary(["SELECT v.n AS n FROM rows(", integer_to_list(Total), ") AS v"]),
+         {ok, Plan} = barrel_bql:compile(Bql),
+         {ok, Seen, #{continuation := C}} = barrel_bql_exec:fold(
+             ?DB, Plan, #{chunk_size => 100},
+             fun(#{<<"n">> := 11}, Acc) -> {stop_before, Acc};
+                (#{<<"n">> := N}, Acc) -> {ok, [N | Acc]} end, []),
+         ?assertEqual(lists:seq(1, 10), lists:reverse(Seen)),
+         {ok, Rest, _} = barrel_docdb:query(?DB, Bql, #{continuation => C, chunk_size => 1000}),
+         ?assertEqual(lists:seq(11, Total), [N || #{<<"n">> := N} <- Rest])
+     end || Total <- [250, 50]].
+
+%% One deadline covers every internal page of a fold: a callback that
+%% outlives it on the first page gets no row of the second.
+deadline_once_per_call(_Config) ->
+    {ok, Plan} = barrel_bql:compile(<<"SELECT v.n AS n FROM rows(30) AS v">>),
+    register(bql_test_source_probe, self()),
+    {timeout, Seen, #{continuation := C}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 10, timeout_ms => 100},
+        fun(#{<<"n">> := 10}, Acc) -> timer:sleep(150), {ok, [10 | Acc]};
+           (#{<<"n">> := N}, Acc) -> {ok, [N | Acc]} end, []),
+    ?assertEqual(lists:seq(1, 10), lists:reverse(Seen)),
+    Deadlines = lists:usort([D || {source_run, {_, #{deadline := D}}} <- drain_msgs()]),
+    ?assertMatch([D] when is_integer(D), Deadlines),
+    {ok, Rest, _} = barrel_docdb:query(?DB, <<"SELECT v.n AS n FROM rows(30) AS v">>,
+                                       #{continuation => C, chunk_size => 1000}),
+    ?assertEqual(lists:seq(11, 30), [N || #{<<"n">> := N} <- Rest]).
+
+%% A continuation carries no deadline: the call resuming it has its own.
+resume_gets_fresh_budget(_Config) ->
+    {ok, Plan} = barrel_bql:compile(<<"SELECT v.n AS n FROM rows(20) AS v">>),
+    {timeout, _, #{continuation := C}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 5, timeout_ms => 50},
+        fun(#{<<"n">> := 3}, Acc) -> timer:sleep(80), {ok, Acc};
+           (_, Acc) -> {ok, Acc} end, []),
+    timer:sleep(100),
+    {ok, Seen, #{has_more := false}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 5, timeout_ms => 1000, continuation => C},
+        fun(#{<<"n">> := N}, Acc) -> {ok, [N | Acc]} end, []),
+    ?assertEqual(lists:seq(4, 20), lists:reverse(Seen)).
+
+%% Without a caller timeout the source's default applies, once per call.
+source_default_deadline(_Config) ->
+    {ok, Plan} = barrel_bql:compile(<<"SELECT v.n AS n FROM rows(20, timeout => 60) AS v">>),
+    {timeout, _, #{continuation := _}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 5},
+        fun(#{<<"n">> := 2}, Acc) -> timer:sleep(100), {ok, Acc};
+           (_, Acc) -> {ok, Acc} end, []),
+    {ok, _, #{has_more := false}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 5}, fun(_, Acc) -> {ok, Acc} end, []).
+
+%% A source that stops at the deadline hands over what it read: run/3
+%% returns those rows with a continuation, a fold delivers them.
+source_stops_at_deadline(_Config) ->
+    Bql = <<"SELECT v.n AS n FROM rows(20, stall => 3) AS v">>,
+    {error, {timeout, #{rows := Rows, continuation := C}}} =
+        barrel_docdb:query(?DB, Bql, #{chunk_size => 10, deadline => past()}),
+    ?assertEqual([1, 2, 3], [N || #{<<"n">> := N} <- Rows]),
+    {ok, Rest, _} = barrel_docdb:query(?DB, <<"SELECT v.n AS n FROM rows(20) AS v">>,
+                                       #{continuation => C, chunk_size => 100}),
+    ?assertEqual(lists:seq(4, 20), [N || #{<<"n">> := N} <- Rest]),
+    {ok, Plan} = barrel_bql:compile(Bql),
+    {timeout, Seen, #{continuation := _}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 10, deadline => past()},
+        fun(#{<<"n">> := N}, Acc) -> {ok, [N | Acc]} end, []),
+    ?assertEqual([], Seen).
+
+%% Plans that cannot resume (sorted by another order, UNNEST) end a
+%% timed out read without a continuation.
+no_resume_without_streaming(_Config) ->
+    [begin
+         {ok, Plan} = barrel_bql:compile(Bql),
+         Res = barrel_bql_exec:fold(?DB, Plan, #{chunk_size => 5, deadline => past()},
+                                    fun(_, Acc) -> {ok, Acc} end, []),
+         ?assertMatch({error, {timeout, _}}, Res),
+         {error, {timeout, M}} = Res,
+         ?assertNot(maps:is_key(continuation, M))
+     end || Bql <- [<<"SELECT * FROM rows(20) AS v ORDER BY v.n DESC">>,
+                    <<"SELECT k FROM rows(20) AS v, UNNEST(v.key) AS k">>]].
+
+%% A pinned read that ends is released, from the start of its last page.
+release_after_read(_Config) ->
+    {ok, Plan} = barrel_bql:compile(<<"SELECT v.n AS n FROM rows(12) AS v">>),
+    register(bql_test_source_probe, self()),
+    {ok, _, #{has_more := false}} = barrel_bql_exec:fold(
+        ?DB, Plan, #{chunk_size => 5}, fun(_, Acc) -> {ok, Acc} end, []),
+    receive {source_released, 10} -> ok after 1000 -> ct:fail(not_released) end.
+
 %%====================================================================
 %% Helpers
 %%====================================================================
+
+past() -> erlang:monotonic_time(millisecond) - 1.
+
+drain_msgs() ->
+    receive M -> [M | drain_msgs()]
+    after 0 -> []
+    end.
+
 
 drain_runs(N) ->
     receive {source_run, _} -> drain_runs(N + 1)

@@ -10,7 +10,7 @@
 -module(barrel_design_modules).
 -behaviour(gen_server).
 
--export([start_link/0, acquire/2, release/1, reload/1, info/0]).
+-export([start_link/0, acquire/2, acquire_loaded/1, release/1, reload/1, info/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -record(entry, {handle, bytes, users = #{} :: #{pid() => pos_integer()}}).
@@ -22,6 +22,11 @@ start_link() ->
 -spec acquire(binary(), binary()) -> {ok, term()} | {error, term()}.
 acquire(Digest, Bytes) ->
     gen_server:call(?MODULE, {acquire, Digest, Bytes, self()}, 30000).
+
+%% @doc Share a module already resident, without its bytes.
+-spec acquire_loaded(binary()) -> {ok, term()} | {error, not_loaded}.
+acquire_loaded(Digest) ->
+    gen_server:call(?MODULE, {acquire, Digest, undefined, self()}, 30000).
 
 %% @doc Drop one of the caller's claims on Digest.
 -spec release(binary()) -> ok.
@@ -48,6 +53,8 @@ handle_call({acquire, Digest, Bytes, Pid}, _From,
         {ok, #entry{handle = H, users = U} = E} ->
             State1 = watch(Pid, State),
             {reply, {ok, H}, State1#{entries := Entries#{Digest => E#entry{users = bump(Pid, U)}}}};
+        error when Bytes =:= undefined ->
+            {reply, {error, not_loaded}, State};
         error ->
             case load(Digest, Bytes, State) of
                 {ok, H, State1} ->

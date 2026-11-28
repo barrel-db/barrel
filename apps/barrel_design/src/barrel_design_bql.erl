@@ -4,12 +4,15 @@
 %% Map rows are `{id, key, value}', grouped rows `{key, value}'. Rows
 %% come in key order, so `ORDER BY v.key' streams. Conditions on
 %% `v.key' narrow the scan (barrel_design_pushdown). Query options
-%% `freshness', `timeout_ms', `authorize' and `max_scan' pass through to
-%% barrel_design:query/3.
+%% `freshness', `authorize' and `max_scan' pass through to
+%% barrel_design:query/3, with the deadline BQL fixed for the call (the
+%% view's `read_timeout_ms' by default). Pages read by a fold are pinned
+%% and carry a `page_start'; a page cut by the deadline carries the rows
+%% it finished, `timeout => true' and its continuation.
 -module(barrel_design_bql).
 -behaviour(barrel_bql_source).
 
--export([init_args/2, run/4, ordered/2, explain/2]).
+-export([init_args/2, run/4, ordered/2, explain/2, default_timeout/2, release/2]).
 
 init_args([Design, View], Named) when is_binary(Design), is_binary(View) ->
     try
@@ -35,7 +38,7 @@ init_args(_Positional, _Named) ->
 
 run(Db, #{design := D, view := V, reduce := Reduce, group_level := Level},
     #{where := Where, chunk_size := Chunk} = Query, Opts) ->
-    QOpts0 = maps:with([freshness, timeout_ms, authorize, max_scan], Opts),
+    QOpts0 = maps:with([freshness, deadline, authorize, max_scan, pin], Opts),
     QOpts1 = QOpts0#{where => Where, limit => Chunk, reduce => Reduce, group_level => Level},
     QOpts = case maps:find(continuation, Query) of
         {ok, C} -> QOpts1#{continuation => C};
@@ -44,10 +47,27 @@ run(Db, #{design := D, view := V, reduce := Reduce, group_level := Level},
     case barrel_design:query(Db, {D, V}, QOpts) of
         {ok, Rows, Meta} ->
             Out = [row(R) || R <- Rows],
-            {ok, Out, maps:with([continuation, generation, checkpoint], Meta)};
+            {ok, Out, maps:with([continuation, page_start, generation, checkpoint], Meta)};
+        {error, {timeout, #{rows := Rows} = T}} ->
+            Out = [row(R) || R <- Rows],
+            {ok, Out, (maps:with([continuation, page_start], T))#{timeout => true,
+                                                                 checkpoint => maps:get(reached, T)}};
         {error, _} = Error ->
             Error
     end.
+
+%% @doc The view's own read timeout, when BQL is given none.
+default_timeout(Db, #{design := D, view := V}) ->
+    case barrel_design:view_limits(Db, {D, V}) of
+        {ok, #{read_timeout_ms := T}} -> T;
+        _ -> infinity
+    end.
+
+%% @doc The read is over: drop the cursor its pages were pinned under.
+release(_Args, PageStart) when is_binary(PageStart) ->
+    barrel_design:release_cursor(<<>>, PageStart);
+release(_Args, _) ->
+    ok.
 
 row(#{id := Id, key := K, value := Val}) ->
     #{<<"id">> => Id, <<"key">> => K, <<"value">> => Val};

@@ -5,28 +5,36 @@
 %% them all before it closes its store.
 -module(barrel_design_cursor).
 
--export([new_table/0, insert/5, lookup/1, release/1, release_db/1, expire/2, evict/2]).
+-export([new_table/0, insert/6, lookup/1, release/1, release_db/1, expire/2, evict/2,
+         modules/1]).
 
 -define(T, barrel_design_cursors).
 
-%% {Id, Db, Instance, ViewId, Generation, Snapshot, LastUsed}
+%% {Id, Db, Instance, ViewId, Generation, Snapshot, LastUsed, Modules}
 -spec new_table() -> ok.
 new_table() ->
     ?T = ets:new(?T, [named_table, public, set, {read_concurrency, true},
                       {write_concurrency, true}]),
     ok.
 
--spec insert(binary(), binary(), binary(), non_neg_integer(), term()) -> pos_integer().
-insert(Db, Inst, Vid, Gen, Snap) ->
+%% A cursor holds the modules its generation runs: their bytes stay in
+%% the catalog until it is released.
+-spec insert(binary(), binary(), binary(), non_neg_integer(), term(), [binary()]) -> pos_integer().
+insert(Db, Inst, Vid, Gen, Snap, Modules) ->
     %% monotonic: cursors used in the same millisecond evict oldest first
     Id = erlang:unique_integer([positive, monotonic]),
-    true = ets:insert(?T, {Id, Db, Inst, Vid, Gen, Snap, now_ms()}),
+    true = ets:insert(?T, {Id, Db, Inst, Vid, Gen, Snap, now_ms(), Modules}),
     Id.
+
+%% @doc The modules a database's open cursors hold.
+-spec modules(binary()) -> [binary()].
+modules(Db) ->
+    lists:usort(lists:append(ets:select(?T, [{{'_', Db, '_', '_', '_', '_', '_', '$1'}, [], ['$1']}]))).
 
 -spec lookup(term()) -> {ok, map()} | error.
 lookup(Id) when is_integer(Id) ->
     case ets:lookup(?T, Id) of
-        [{Id, Db, Inst, Vid, Gen, Snap, _}] ->
+        [{Id, Db, Inst, Vid, Gen, Snap, _, _}] ->
             _ = ets:update_element(?T, Id, {7, now_ms()}),
             {ok, #{db => Db, instance => Inst, vid => Vid, gen => Gen, snap => Snap}};
         [] ->
@@ -38,21 +46,21 @@ lookup(_) ->
 -spec release(term()) -> ok.
 release(Id) ->
     case ets:take(?T, Id) of
-        [{_, _, _, _, _, Snap, _}] -> barrel_design_store:release(Snap);
+        [{_, _, _, _, _, Snap, _, _}] -> barrel_design_store:release(Snap);
         [] -> ok
     end.
 
 %% @doc Release every cursor of a database: its store is closing.
 -spec release_db(binary()) -> ok.
 release_db(Db) ->
-    [release(Id) || Id <- ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '_'}, [], ['$1']}])],
+    [release(Id) || Id <- ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '_', '_'}, [], ['$1']}])],
     ok.
 
 %% @doc Release the database's cursors unused for `Ttl' milliseconds.
 -spec expire(binary(), non_neg_integer()) -> ok.
 expire(Db, Ttl) ->
     Before = now_ms() - Ttl,
-    [release(Id) || Id <- ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '$2'},
+    [release(Id) || Id <- ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '$2', '_'},
                                            [{'<', '$2', Before}], ['$1']}])],
     ok.
 
@@ -60,7 +68,7 @@ expire(Db, Ttl) ->
 %% holds fewer than `Max'.
 -spec evict(binary(), pos_integer()) -> ok.
 evict(Db, Max) ->
-    Held = ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '$2'}, [], [{{'$2', '$1'}}]}]),
+    Held = ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '$2', '_'}, [], [{{'$2', '$1'}}]}]),
     case length(Held) - Max + 1 of
         N when N > 0 -> [release(Id) || {_, Id} <- lists:sublist(lists:sort(Held), N)], ok;
         _ -> ok

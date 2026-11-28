@@ -8,13 +8,25 @@
 -define(I64_MIN, -(1 bsl 63)).
 -define(I64_MAX, (1 bsl 63) - 1).
 
+%% A value read by a view with a Wasm reducer is bounded like a guest's:
+%% its CBOR may not exceed `max_value_bytes', or the document's map
+%% fails with `value_too_large', so two values always fit one reducer
+%% call. Other views keep values of any size.
 -spec map(map(), map()) -> barrel_design_guest:result().
-map(#{key := KeySpec, value := ValueSpec}, Doc) ->
+map(#{key := KeySpec, value := ValueSpec} = View, Doc) ->
     case {key(KeySpec, Doc), value(ValueSpec, Doc)} of
-        {{ok, Key}, {ok, Value}} -> {ok, [{Key, Value}]};
+        {{ok, Key}, {ok, Value}} -> bounded(View, Key, Value);
         {_, {error, _} = Error} -> Error;
         _ -> {ok, []}
     end.
+
+bounded(#{reduce := #{module := _}, limits := #{max_value_bytes := Max}}, Key, Value) ->
+    case byte_size(barrel_docdb_codec_cbor:encode_wire(Value)) > Max of
+        true -> {error, value_too_large};
+        false -> {ok, [{Key, Value}]}
+    end;
+bounded(_View, Key, Value) ->
+    {ok, [{Key, Value}]}.
 
 key({array, Comps}, Doc) ->
     Parts = [part(C, Doc) || C <- Comps],

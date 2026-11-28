@@ -200,7 +200,7 @@ expiry(Config) ->
         barrel_design:query(Db, ?V, #{reduce => false, limit => 2, continuation => C}).
 
 held(Db) ->
-    ets:select_count(barrel_design_cursors, [{{'_', Db, '_', '_', '_', '_', '_'}, [], [true]}]).
+    ets:select_count(barrel_design_cursors, [{{'_', Db, '_', '_', '_', '_', '_', '_'}, [], [true]}]).
 
 %% A read that started before a rebuild keeps reading its generation to
 %% the end, consistently, while new reads get the new one.

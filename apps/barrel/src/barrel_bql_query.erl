@@ -38,9 +38,9 @@ run(#{docdb := DbBin} = Db, #{source := {table_fn, Fn, Args}} = Plan,
     barrel_bql_exec:observe(DbBin, run_table_fn(Db, Fn, Args, Plan, Opts)).
 
 -spec fold(barrel:db(), barrel_bql_lower:plan(), map(),
-           fun((map(), term()) -> {ok, term()} | {stop, term()}),
+           fun((map(), term()) -> {ok, term()} | {stop, term()} | {stop_before, term()}),
            term()) ->
-    {ok, term(), map()} | {error, term()}.
+    {ok, term(), map()} | {timeout, term(), map()} | {error, term()}.
 fold(_Db, #{subscribe := true}, _Opts, _Fun, _Acc) ->
     {error, {unsupported, subscribe}};
 fold(#{docdb := DbBin}, #{source := {collection, _}} = Plan, Opts, Fun,
@@ -221,5 +221,6 @@ fold_rows([], _Fun, Acc) ->
 fold_rows([Row | Rest], Fun, Acc0) ->
     case Fun(Row, Acc0) of
         {ok, Acc} -> fold_rows(Rest, Fun, Acc);
-        {stop, Acc} -> Acc
+        {stop, Acc} -> Acc;
+        {stop_before, Acc} -> Acc
     end.

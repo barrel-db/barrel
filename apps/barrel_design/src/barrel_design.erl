@@ -8,9 +8,11 @@
 
 -export([install/3, uninstall/2, list/1, module/1]).
 -export([query/3, release_cursor/2, refresh/2, refresh/3, rebuild/2, status/2]).
+-export([view_limits/2]).
 -export([preview/3, preview/4]).
 
 -define(DEFAULT_TIMEOUT, 1000).
+-define(DEFAULT_READ_TIMEOUT, 5000).
 
 -type view_ref() :: {Design :: binary(), View :: binary()}.
 -type checkpoint() :: #{instance_id := binary(), last_seq := binary()}.
@@ -35,15 +37,57 @@
 %% version keeps the rows of every view whose signature is unchanged and
 %% rebuilds the others in a new generation, the old one serving reads
 %% until the new one has caught up.
+%%
+%% Inputs are bounded before any of them is encoded or hashed: at most
+%% 16 modules, each WAT text or binary at most 4 MiB, 16 MiB in all, and
+%% a manifest of at most 256 KiB (`{error, {input_too_large, What, Size,
+%% Max}}').
 -spec install(binary(), map(), #{binary() => binary() | {wat, binary()} | {wasm, binary()}}) ->
     {ok, map()} | {error, term()}.
 install(Db, Design, Modules0) when is_binary(Db), is_map(Design), is_map(Modules0) ->
-    case module_bytes(Modules0) of
-        {ok, Modules} ->
-            with_worker(Db, fun(Pid) -> barrel_design_db:install(Pid, Design, Modules) end, 3);
+    case check_inputs(Design, Modules0) of
+        ok ->
+            case module_bytes(Modules0) of
+                {ok, Modules} ->
+                    with_worker(Db, fun(Pid) -> barrel_design_db:install(Pid, Design, Modules) end, 3);
+                {error, _} = Error ->
+                    Error
+            end;
         {error, _} = Error ->
             Error
     end.
+
+-define(MAX_INSTALL_MODULES, 16).
+-define(MAX_SOURCE_BYTES, 4194304).
+-define(MAX_INSTALL_BYTES, 16777216).
+-define(MAX_MANIFEST_BYTES, 262144).
+
+%% Sizes only: nothing is parsed, encoded or hashed here.
+check_inputs(Design, Modules) ->
+    Sizes = [source_size(Src) || Src <- maps:values(Modules)],
+    Manifest = erlang:external_size(Design),
+    if
+        map_size(Modules) > ?MAX_INSTALL_MODULES ->
+            {error, {input_too_large, modules, map_size(Modules), ?MAX_INSTALL_MODULES}};
+        Manifest > ?MAX_MANIFEST_BYTES ->
+            {error, {input_too_large, manifest, Manifest, ?MAX_MANIFEST_BYTES}};
+        true ->
+            case [S || S <- Sizes, S > ?MAX_SOURCE_BYTES] of
+                [Big | _] -> {error, {input_too_large, module, Big, ?MAX_SOURCE_BYTES}};
+                [] ->
+                    case lists:sum(Sizes) of
+                        Total when Total > ?MAX_INSTALL_BYTES ->
+                            {error, {input_too_large, modules_total, Total, ?MAX_INSTALL_BYTES}};
+                        _ -> ok
+                    end
+            end
+    end.
+
+source_size({wat, Text}) when is_binary(Text) -> byte_size(Text);
+source_size({wat, Text}) when is_list(Text) -> iolist_size(Text);
+source_size({wasm, Bytes}) when is_binary(Bytes) -> byte_size(Bytes);
+source_size(Bytes) when is_binary(Bytes) -> byte_size(Bytes);
+source_size(_) -> 0.
 
 %% The database's process, started for an install; one that stops on its
 %% own during the call is replaced.
@@ -146,30 +190,50 @@ list(Db) ->
 %% keeps the cursor even for a last page and adds `page_start', a token
 %% for the first row of the page; release_cursor/2 frees a cursor early.
 -spec query(binary(), view_ref(), map()) -> {ok, [map()], map()} | {error, term()}.
-query(Db, {Design, View}, Opts) when is_binary(Db), is_map(Opts) ->
-    case authorize(Db, Opts) of
+query(Db, {Design, View}, Opts0) when is_binary(Db), is_map(Opts0) ->
+    case authorize(Db, Opts0) of
         ok ->
             case view_entry(Db, Design, View) of
-                {ok, Entry} when is_map_key(continuation, Opts) ->
-                    %% the cursor's snapshot fixes what the read sees
-                    resume(Entry, maps:get(continuation, Opts), Opts);
-                {ok, #{pid := Pid} = Entry} ->
-                    case freshness(Pid, Opts) of
-                        ok ->
-                            case first_page(Entry, Opts) of
-                                {error, {building, _}} = Building ->
-                                    %% a dormant view starts on its first query
-                                    ok = barrel_design_view:start(Pid),
-                                    Building;
-                                Result ->
-                                    Result
-                            end;
-                        {error, _} = Error -> Error
-                    end;
+                {ok, Entry} ->
+                    %% one deadline for this call: the freshness wait, slot
+                    %% waits, the scan and every guest call
+                    Opts = Opts0#{deadline => request_deadline(Entry, Opts0)},
+                    read(Entry, Opts);
                 {error, _} = Error -> Error
             end;
         {error, _} = Error -> Error
     end.
+
+read(Entry, #{continuation := Token} = Opts) ->
+    %% the cursor's snapshot fixes what the read sees
+    resume(Entry, Token, Opts);
+read(#{pid := Pid} = Entry, Opts) ->
+    case freshness(Pid, Opts) of
+        ok ->
+            case first_page(Entry, Opts) of
+                {error, {building, _}} = Building ->
+                    %% a dormant view starts on its first query
+                    ok = barrel_design_view:start(Pid),
+                    Building;
+                Result ->
+                    Result
+            end;
+        {error, {timeout, Reached}} when not is_map(Reached) ->
+            {error, {timeout, #{reached => Reached}}};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% `deadline' (monotonic milliseconds) or `timeout_ms' from the caller,
+%% else the view's `read_timeout_ms'. A continuation carries none: each
+%% call resuming one has its own.
+request_deadline(_Entry, #{deadline := D}) when is_integer(D) -> D;
+request_deadline(_Entry, #{timeout_ms := T}) when is_integer(T), T >= 0 ->
+    erlang:monotonic_time(millisecond) + T;
+request_deadline(#{def := #{limits := #{read_timeout_ms := T}}}, _Opts) ->
+    erlang:monotonic_time(millisecond) + T;
+request_deadline(_Entry, _Opts) ->
+    erlang:monotonic_time(millisecond) + ?DEFAULT_READ_TIMEOUT.
 
 authorize(Db, #{authorize := Fun}) when is_function(Fun, 1) ->
     case Fun(Db) of
@@ -180,8 +244,8 @@ authorize(Db, #{authorize := Fun}) when is_function(Fun, 1) ->
 authorize(_Db, _Opts) ->
     ok.
 
-freshness(Pid, #{freshness := {wait_for, Target}} = Opts) ->
-    case barrel_design_view:wait_for(Pid, Target, deadline(Opts)) of
+freshness(Pid, #{freshness := {wait_for, Target}, deadline := Deadline}) ->
+    case barrel_design_view:wait_for(Pid, Target, Deadline) of
         {ok, _} -> ok;
         {error, _} = Error -> Error
     end;
@@ -200,12 +264,12 @@ first_page(#{store := Store} = Entry, Opts) ->
                     case maps:is_key(next, Ctx) orelse maps:get(pin, Opts, false) of
                         true ->
                             case pin(Entry, Ctx, Snap) of
-                                {ok, Id} -> {ok, Rows, with_tokens(Entry, Meta, Id, Ctx, Opts)};
+                                {ok, Id} -> answer(Rows, with_tokens(Entry, Meta, Id, Ctx, Opts), Ctx);
                                 {error, _} = Error -> barrel_design_store:release(Snap), Error
                             end;
                         false ->
                             barrel_design_store:release(Snap),
-                            {ok, Rows, Meta}
+                            answer(Rows, Meta, Ctx)
                     end;
                 {error, _} = Error ->
                     barrel_design_store:release(Snap),
@@ -224,9 +288,12 @@ resume(#{instance := Inst, design := D, view := V, vid := Vid} = Entry, Token, O
                 {ok, #{vid := Vid, instance := Inst, gen := G, snap := Snap}} ->
                     try page(Entry, Snap, G, (position(P))#{now => Now, hash => Hash}, Opts) of
                         {ok, Rows, Meta, Ctx} ->
-                            Keep = maps:is_key(next, Ctx) orelse maps:get(pin, Opts, false),
+                            %% a read cut without progress may be retried with
+                            %% the same token: its cursor stays
+                            Keep = maps:is_key(next, Ctx) orelse maps:get(pin, Opts, false)
+                                orelse maps:get(timeout, Ctx, false),
                             _ = Keep orelse barrel_design_cursor:release(Id),
-                            {ok, Rows, with_tokens(Entry, Meta, Id, Ctx, Opts)};
+                            answer(Rows, with_tokens(Entry, Meta, Id, Ctx, Opts), Ctx);
                         {error, _} = Error ->
                             Error
                     catch
@@ -241,13 +308,28 @@ resume(#{instance := Inst, design := D, view := V, vid := Vid} = Entry, Token, O
             Error
     end.
 
+%% A page cut by the deadline answers `{error, {timeout, ...}}' with the
+%% rows it finished and, when it moved, a continuation for the rest.
+answer(Rows, Meta, #{timeout := true} = Ctx) ->
+    T0 = maps:merge(#{reached => maps:get(checkpoint, Meta), rows => Rows},
+                    maps:with([continuation, page_start], Meta)),
+    T = case Ctx of
+        #{open_group := GKey} when not is_map_key(continuation, Meta) -> T0#{group => GKey};
+        _ -> T0
+    end,
+    {error, {timeout, T}};
+answer(Rows, Meta, _Ctx) ->
+    {ok, Rows, Meta}.
+
 %% One page under Snap. Gen is the cursor's generation, or `any' for a
 %% first page, which takes the current one.
-page(#{vid := Vid, store := Store, instance := Inst}, Snap, Gen, Resume, Opts) ->
+page(#{vid := Vid, store := Store, instance := Inst} = Entry, Snap, Gen, Resume, Opts) ->
     case barrel_design_index:read_state(Store, Vid, Snap) of
         {ok, #{current := #{complete := true, gen := G, def := Def, checkpoint := Cp}}}
           when Gen =:= any; Gen =:= G ->
             Hash = shape_hash(Def, Opts),
+            Meta = #{generation => G, status => complete,
+                     checkpoint => #{instance_id => Inst, last_seq => Cp}},
             case maps:get(hash, Resume, Hash) of
                 Hash ->
                     Position = maps:without([now, hash], Resume),
@@ -256,11 +338,13 @@ page(#{vid := Vid, store := Store, instance := Inst}, Snap, Gen, Resume, Opts) -
                         #{now := Now} -> IOpts#{now => Now};
                         _ -> IOpts
                     end,
-                    case barrel_design_index:query(Store, Snap, Vid, G, Def, IOpts1) of
+                    Read = fun(IOpts2) -> barrel_design_index:query(Store, Snap, Vid, G, Def, IOpts2) end,
+                    case with_reducer(Entry, Def, IOpts1, Read) of
                         {ok, Rows, IMeta} ->
-                            Meta = #{generation => G, status => complete,
-                                     checkpoint => #{instance_id => Inst, last_seq => Cp}},
-                            {ok, Rows, Meta, progress(IMeta#{gen => G, hash => Hash})};
+                            {ok, Rows, Meta, progress(IMeta#{gen => G, hash => Hash,
+                                                             modules => barrel_design_manifest:view_modules(Def)})};
+                        {error, {timeout, slot}} ->
+                            {error, {timeout, #{reached => maps:get(checkpoint, Meta), rows => []}}};
                         {error, _} = Error ->
                             Error
                     end;
@@ -275,6 +359,72 @@ page(#{vid := Vid, store := Store, instance := Inst}, Snap, Gen, Resume, Opts) -
             {error, {building, #{instance_id => Inst, last_seq => <<0:96>>}}}
     end.
 
+%% A grouped read of a view with a Wasm reducer runs its guest calls under
+%% one slot of the node's budget, taken before the request's deadline,
+%% with the generation's reducer module loaded for the page.
+with_reducer(#{db := Db}, #{reduce := #{module := D, export := E, value := VSpec},
+                            limits := L} = Def, Opts, Read) ->
+    case barrel_design_index:reduce_mode(Def, Opts) of
+        {true, _, _} ->
+            Deadline = maps:get(deadline, Opts, infinity),
+            case reducer_module(Db, D) of
+                {ok, H} ->
+                    try
+                        case barrel_design_slots:acquire(Db, Deadline) of
+                            {ok, Slot} ->
+                                try Read(Opts#{reducer => reducer(H, D, E, VSpec, L, Slot, Deadline)})
+                                after barrel_design_slots:release(Slot)
+                                end;
+                            {error, timeout} ->
+                                {error, {timeout, slot}}
+                        end
+                    after
+                        barrel_design_modules:release(D)
+                    end;
+                {error, _} = Error ->
+                    Error
+            end;
+        _ ->
+            Read(Opts)
+    end;
+with_reducer(_Entry, _Def, Opts, Read) ->
+    Read(Opts).
+
+reducer_module(Db, D) ->
+    case barrel_design_modules:acquire_loaded(D) of
+        {ok, _} = Ok -> Ok;
+        {error, not_loaded} ->
+            case barrel_design_catalog:module_bytes(Db, D) of
+                {ok, Bytes} -> barrel_design_modules:acquire(D, Bytes);
+                {error, _} -> {error, {missing_module, binary:encode_hex(D, lowercase)}}
+            end
+    end.
+
+reducer(H, D, Export, VSpec, #{max_reduce_values := F, max_reduce_bytes := RB,
+                               max_value_bytes := VB} = Limits, Slot, Deadline) ->
+    Spec = #{export => Export, value => VSpec, limits => Limits},
+    Call = fun(Batch, Rereduce) ->
+        Opts = #{slot => Slot, deadline => Deadline},
+        Result = case barrel_design_guest:reduce(H, Spec, Batch, Rereduce, Opts) of
+            {error, module_not_loaded} ->
+                %% the engine lost it: load it again from our bytes
+                {ok, H1} = barrel_design_modules:reload(D),
+                barrel_design_guest:reduce(H1, Spec, Batch, Rereduce, Opts);
+            Other ->
+                Other
+        end,
+        case Result of
+            {error, timeout} ->
+                case Deadline =/= infinity andalso erlang:monotonic_time(millisecond) >= Deadline of
+                    true -> {error, deadline};
+                    false -> {error, timeout}
+                end;
+            _ ->
+                Result
+        end
+    end,
+    #{call => Call, values => F, bytes => RB, value_bytes => VB}.
+
 %% A next position is kept only when it is ahead of where the page
 %% started, so following continuations never repeats a position.
 progress(#{next := Next, start := Start} = Ctx) ->
@@ -286,8 +436,8 @@ progress(#{next := Next, start := Start} = Ctx) ->
 progress(Ctx) ->
     Ctx.
 
-pin(#{worker := Worker, instance := Inst, vid := Vid}, #{gen := G}, Snap) ->
-    case barrel_design_db:pin(Worker, Inst, Vid, G, Snap) of
+pin(#{worker := Worker, instance := Inst, vid := Vid}, #{gen := G, modules := Mods}, Snap) ->
+    case barrel_design_db:pin(Worker, Inst, Vid, G, Snap, Mods) of
         {ok, Id} -> {ok, Id};
         {error, _} -> {error, unavailable}
     end.
@@ -314,7 +464,7 @@ position_fields(Pos) ->
     end,
     case maps:get(group, Pos, undefined) of
         undefined -> P;
-        {GKey, {Tag, N}} -> P#{<<"r">> => [bytesify(GKey), atom_to_binary(Tag), N]}
+        {GKey, {Tag, N}} -> P#{<<"r">> => [bytesify(GKey), atom_to_binary(Tag), bytesify(N)]}
     end.
 
 position(P) ->
@@ -324,7 +474,8 @@ position(P) ->
         _ -> #{}
     end,
     case P of
-        #{<<"r">> := [GKey, Tag, N]} when Tag =:= <<"sum">>; Tag =:= <<"count">> ->
+        #{<<"r">> := [GKey, Tag, N]}
+          when Tag =:= <<"sum">>; Tag =:= <<"count">>; Tag =:= <<"partial">> ->
             Base#{group => {GKey, {binary_to_existing_atom(Tag), N}}};
         _ -> Base
     end.
@@ -348,6 +499,15 @@ shape_hash(#{reduce := R}, Opts) ->
               inclusive_end => maps:get(inclusive_end, Opts, true),
               select => maps:with([key, start_key, end_key, key_prefix, where], Opts)},
     binary:part(crypto:hash(sha256, term_to_binary(Shape, [deterministic])), 0, 16).
+
+%% @private The limits of an installed view.
+-spec view_limits(binary(), view_ref()) -> {ok, map()} | {error, term()}.
+view_limits(Db, {Design, View}) ->
+    case view_entry(Db, Design, View) of
+        {ok, #{def := #{limits := L}}} -> {ok, L};
+        {ok, _} -> {error, not_found};
+        {error, _} = Error -> Error
+    end.
 
 %% @doc Release a cursor before its time-to-live: the read it served is
 %% over. A token already expired or released is fine.
@@ -418,11 +578,16 @@ status(Db, {Design, View}) ->
 
 view_entry(Db, Design, View) ->
     case attached(Db) of
-        {ok, #{views := Views, store := Store, instance := Inst, pid := Worker}} ->
+        {ok, #{views := Views, store := Store, instance := Inst, pid := Worker} = Published} ->
             case maps:find({Design, View}, Views) of
                 {ok, #{pid := Pid, vid := Vid}} ->
+                    Def = case Published of
+                        #{designs := #{Design := #{views := #{View := D}}}} -> D;
+                        _ -> #{}
+                    end,
                     {ok, #{pid => Pid, vid => Vid, store => Store, instance => Inst,
-                           design => Design, view => View, worker => Worker}};
+                           design => Design, view => View, worker => Worker, db => Db,
+                           def => Def}};
                 error -> {error, {unknown_view, Design, View}}
             end;
         {error, not_found} ->
@@ -457,67 +622,224 @@ deadline(Opts) ->
 %%====================================================================
 
 %% @doc Run a view definition over sample documents without installing
-%% anything. Source is `{wat, Text}' or `{wasm, Bytes}', checked as
-%% install/3 checks it but never loaded into the node's module cache. The
-%% view is a manifest view whose `map' omits `module'. Returns, per
-%% document, its rows, its error or that the selector skipped it.
--spec preview({wat, binary() | string()} | {wasm, binary()}, map(), [map()]) ->
+%% anything. Source is `{wat, Text}' or `{wasm, Bytes}', used as the
+%% view's map module (its `map' omits `module'). Returns, per document,
+%% its rows, its error or that the selector skipped it. See preview/4.
+-spec preview({wat, binary() | string()} | {wasm, binary()} | map(), map(), [map()]) ->
     {ok, [map()]} | {error, term()}.
-preview(Source, View, Docs) ->
-    preview(Source, View, Docs, #{}).
-
-%% @doc preview/3 with options: `timeout_ms' (default 5000) bounds the
-%% wait for a guest slot, which previews share with indexing and reads.
--spec preview({wat, binary() | string()} | {wasm, binary()}, map(), [map()], map()) ->
-    {ok, [map()]} | {error, term()}.
-preview(Source, View, Docs, Opts) when is_map(View), is_list(Docs), is_map(Opts) ->
-    case preview_module(Source) of
-        {ok, Module, Digest} ->
-            Map = maps:get(map, View, maps:get(<<"map">>, View, #{})),
-            Design = #{name => <<"preview">>, version => 1,
-                       views => #{<<"preview">> =>
-                                      maps:remove(<<"map">>, View#{map => Map#{module => Digest}})}},
-            case barrel_design_manifest:normalize(Design) of
-                {ok, #{views := #{<<"preview">> := V}}} ->
-                    preview_run(Module, V, Docs, deadline(Opts#{timeout_ms => maps:get(timeout_ms, Opts, 5000)}));
+preview(Source, View, Docs) when is_tuple(Source) ->
+    case shorthand(Source, View) of
+        {ok, View1, Modules} ->
+            case preview(View1, Modules, Docs, #{}) of
+                {ok, #{docs := Out}} -> {ok, Out};
                 {error, _} = Error -> Error
             end;
-        {error, _} = Error ->
-            Error
+        {error, _} = Error -> Error
+    end;
+preview(View, Modules, Docs) when is_map(View) ->
+    case preview(View, Modules, Docs, #{}) of
+        {ok, #{docs := Out}} -> {ok, Out};
+        {error, _} = Error -> Error
     end.
 
-%% The same bytes install/3 would store, compiled without the cache.
-preview_module(Source) ->
+%% @doc Preview any view as install/3 would run it: a native map, or a
+%% Wasm map, with a built-in or a Wasm reducer in the same or another
+%% module. `Modules' is install/3's `#{Digest => Bytes | {wat, Text}}'
+%% (or a `{wat, _} | {wasm, _}' source for the map, as in preview/3).
+%% Inputs, the manifest and each module in its role are checked as at
+%% install; nothing is stored or loaded into the node's module cache.
+%%
+%% At most `max_preview_docs' documents (default 1000). Maps run in the
+%% indexer's batches, and every batch and reducer call takes a slot of
+%% the node's guest budget before the deadline: `timeout_ms' (default
+%% the view's `read_timeout_ms').
+%%
+%% Returns `#{docs => PerDocument, groups => Groups}', the groups at
+%% `group_level' (default `exact'). A Wasm reducer's groups are computed
+%% under leaf batches of 1, 7 and `max_reduce_values' values and rereduce
+%% fan-ins of 2 and `max_reduce_values'; different results answer
+%% `{error, {inconsistent_reduce, Group, Results}}'. This catches a
+%% reducer that depends on batch boundaries or on how partials combine.
+%% It does not, and need not, catch one that depends on value order:
+%% values always reach a reducer in index order.
+-spec preview(map() | tuple(), map(), [map()], map()) -> {ok, map()} | {error, term()}.
+preview(Source, View, Docs, Opts) when is_tuple(Source) ->
+    case shorthand(Source, View) of
+        {ok, View1, Modules} -> preview(View1, Modules, Docs, Opts);
+        {error, _} = Error -> Error
+    end;
+preview(View, Modules0, Docs, Opts) when is_map(View), is_map(Modules0), is_list(Docs), is_map(Opts) ->
+    MaxDocs = application:get_env(barrel_design, max_preview_docs, 1000),
+    case length(Docs) > MaxDocs of
+        true -> {error, {too_many_docs, length(Docs), MaxDocs}};
+        false ->
+            case check_inputs(View, Modules0) of
+                ok -> preview_checked(View, Modules0, Docs, Opts);
+                {error, _} = Error -> Error
+            end
+    end.
+
+shorthand(Source, View) ->
     case module(Source) of
         {ok, Digest, Bytes} ->
-            case wasm:compile(Bytes) of
-                {ok, Module} -> {ok, Module, Digest};
-                {error, E} -> {error, {invalid_module, wasm, E}}
-            end;
+            Map = maps:get(map, View, maps:get(<<"map">>, View, #{})),
+            {ok, (maps:remove(<<"map">>, View))#{map => Map#{module => Digest}}, #{Digest => Bytes}};
         {error, _} = Error ->
             Error
     end.
 
-preview_run(Module, #{map := #{export := Export} = Map, limits := Limits} = View, Docs, Deadline) ->
-    case barrel_design_module:check(Module, preview, #{export => Export,
-                                                       max_memory_pages => maps:get(max_memory_pages, Limits)}) of
-        {ok, _} ->
-            {ok, Sel} = barrel_design_manifest:selector(maps:get(select, View)),
-            Spec = guest_spec(View),
-            Selected = [D || D <- Docs, barrel_design_manifest:selected(Sel, D)],
-            _ = Map,
-            case barrel_design_slots:with(?PREVIEW, Deadline, fun(Slot) ->
-                     barrel_design_guest:run(Module, Spec, Selected, #{slot => Slot})
-                 end) of
-                {error, timeout} ->
-                    {error, timeout};
-                Mapped ->
-                    Results = maps:from_list(lists:zip([id(D) || D <- Selected], Mapped)),
-                    {ok, [preview_row(id(D), maps:find(id(D), Results)) || D <- Docs]}
-            end;
-        {error, _} = Error ->
-            Error
+preview_checked(View0, Modules0, Docs, Opts) ->
+    maybe
+        {ok, Modules} ?= module_bytes(Modules0),
+        {ok, #{views := #{<<"preview">> := View}}} ?=
+            barrel_design_manifest:normalize(#{name => <<"preview">>, version => 1,
+                                               views => #{<<"preview">> => View0}}),
+        {ok, Compiled} ?= preview_modules(View, Modules),
+        #{limits := #{read_timeout_ms := T}} = View,
+        Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout_ms, Opts, T),
+        {ok, Sel} = barrel_design_manifest:selector(maps:get(select, View)),
+        Selected = [D || D <- Docs, barrel_design_manifest:selected(Sel, D)],
+        {ok, Mapped} ?= preview_map(View, Compiled, Selected, Deadline),
+        Results = maps:from_list(lists:zip([id(D) || D <- Selected], Mapped)),
+        PerDoc = [preview_row(id(D), maps:find(id(D), Results)) || D <- Docs],
+        {ok, Groups} ?= preview_groups(View, Compiled, lists:zip(Selected, Mapped),
+                                       maps:get(group_level, Opts, exact), Deadline),
+        {ok, #{docs => PerDoc, groups => Groups}}
     end.
+
+%% Each module the view runs, checked against its digest and its role,
+%% then compiled outside the node's cache.
+preview_modules(#{map := Map, reduce := Reduce, limits := L}, Modules) ->
+    Uses = [{D, E, map} || #{module := D, export := E} <- [Map]]
+        ++ [{D, E, reduce} || #{module := D, export := E} <- [Reduce]],
+    lists:foldl(fun({D, E, Role}, {ok, Acc}) ->
+                        case maps:find(D, Modules) of
+                            {ok, Bytes} ->
+                                case barrel_design_module:check_bytes(
+                                         Bytes, D, #{export => E, role => Role,
+                                                     max_memory_pages => maps:get(max_memory_pages, L)}) of
+                                    {ok, _} ->
+                                        {ok, M} = wasm:compile(Bytes),
+                                        {ok, Acc#{D => M}};
+                                    {error, _} = Error -> Error
+                                end;
+                            error ->
+                                {error, {missing_module, binary:encode_hex(D, lowercase)}}
+                        end;
+                   (_, Error) -> Error
+                end, {ok, #{}}, Uses).
+
+preview_map(#{map := native} = View, _Compiled, Docs, _Deadline) ->
+    {ok, [barrel_design_native:map(View, D) || D <- Docs]};
+preview_map(#{map := #{module := D}} = View, Compiled, Docs, Deadline) ->
+    Batch = application:get_env(barrel_design, batch_size, 64),
+    Spec = guest_spec(View),
+    Module = maps:get(D, Compiled),
+    lists:foldl(fun(Chunk, {ok, Acc}) ->
+                        case barrel_design_slots:with(?PREVIEW, Deadline, fun(Slot) ->
+                                 barrel_design_guest:run(Module, Spec, Chunk, #{slot => Slot})
+                             end) of
+                            {error, timeout} -> {error, timeout};
+                            Results -> {ok, Acc ++ Results}
+                        end;
+                   (_, Error) -> Error
+                end, {ok, []}, chunks(Docs, Batch)).
+
+%% Groups in index order: rows sorted by key, document id and ordinal.
+preview_groups(#{reduce := none}, _Compiled, _Mapped, _Level, _Deadline) ->
+    {ok, []};
+preview_groups(#{reduce := Reduce, limits := L}, Compiled, Mapped, Level, Deadline) ->
+    Rows = lists:sort([{barrel_design_key:encode(K), barrel_design_key:encode(Id), Ord, K, V}
+                       || {#{<<"id">> := Id}, {ok, Emitted}} <- Mapped,
+                          {Ord, {K, V}} <- lists:enumerate(0, Emitted)]),
+    Grouped = group_rows([{group_key(K, Level), V} || {_, _, _, K, V} <- Rows]),
+    lists:foldl(fun({GKey, Values}, {ok, Acc}) ->
+                        case preview_reduce(Reduce, L, Compiled, GKey, Values, Deadline) of
+                            {ok, V} -> {ok, Acc ++ [#{key => GKey, value => V}]};
+                            {error, _} = Error -> Error
+                        end;
+                   (_, Error) -> Error
+                end, {ok, []}, Grouped).
+
+group_key(Key, exact) -> Key;
+group_key(_Key, 0) -> null;
+group_key(Key, N) when is_list(Key) -> lists:sublist(Key, N);
+group_key(Key, _N) -> Key.
+
+group_rows([]) -> [];
+group_rows([{G, V} | Rest]) ->
+    {Same, Others} = lists:splitwith(fun({G1, _}) -> G1 =:= G end, Rest),
+    [{G, [V | [V1 || {_, V1} <- Same]]} | group_rows(Others)].
+
+preview_reduce('_count', _L, _Compiled, _G, Values, _Deadline) -> {ok, length(Values)};
+preview_reduce('_sum', _L, _Compiled, _G, Values, _Deadline) ->
+    {ok, lists:sum([V || V <- Values, is_integer(V)])};
+preview_reduce(#{module := D, export := E, value := VSpec}, L, Compiled, GKey, Values, Deadline) ->
+    #{max_reduce_values := F, max_reduce_bytes := RB} = L,
+    Spec = #{export => E, value => VSpec, limits => L},
+    Module = maps:get(D, Compiled),
+    Call = fun(Batch, Rereduce) ->
+        barrel_design_slots:with(?PREVIEW, Deadline, fun(Slot) ->
+            barrel_design_guest:reduce(Module, Spec, Batch, Rereduce,
+                                       #{slot => Slot, deadline => Deadline})
+        end)
+    end,
+    Shapes = lists:usort([{min(Leaf, F), Fan} || Leaf <- [1, 7, F], Fan <- [2, F]]),
+    Results = [{Shape, partitioned(Call, Values, Shape, RB)} || Shape <- Shapes],
+    case [R || {_, {error, _} = R} <- Results] of
+        [{error, Why} | _] -> {error, {reduce_failed, GKey, Why}};
+        [] ->
+            case lists:usort([V || {_, {ok, V}} <- Results]) of
+                [V] -> {ok, V};
+                _ -> {error, {inconsistent_reduce, GKey, [{S, V} || {S, {ok, V}} <- Results]}}
+            end
+    end.
+
+%% Leaf batches of at most `Leaf' values within the byte budget, then
+%% rereduce rounds of `Fan' partials (never one alone) down to one.
+partitioned(Call, Values, {Leaf, Fan}, RB) ->
+    case reduce_all(Call, leaf_batches(Values, Leaf, RB), false) of
+        {ok, [P]} -> {ok, P};
+        {ok, Partials} -> rereduce(Call, Partials, Fan, RB);
+        {error, _} = Error -> Error
+    end.
+
+%% A round's last partial, when alone, waits for the next round: a
+%% rereduce call always takes at least two.
+rereduce(_Call, [P], _Fan, _RB) -> {ok, P};
+rereduce(Call, Partials, Fan, RB) ->
+    case reduce_all(Call, leaf_batches(Partials, Fan, RB), true) of
+        {ok, Next} -> rereduce(Call, Next, Fan, RB);
+        {error, _} = Error -> Error
+    end.
+
+reduce_all(Call, Batches, Rereduce) ->
+    lists:foldl(fun([P], {ok, Acc}) when Rereduce -> {ok, Acc ++ [P]};
+                   (B, {ok, Acc}) ->
+                        case Call(B, Rereduce) of
+                            {ok, V} -> {ok, Acc ++ [V]};
+                            {error, _} = Error -> Error
+                        end;
+                   (_, Error) -> Error
+                end, {ok, []}, Batches).
+
+leaf_batches([], _Leaf, _RB) -> [];
+leaf_batches(Values, Leaf, RB) ->
+    {Batch, Rest} = take_batch(Values, Leaf, RB, 9, []),
+    [Batch | leaf_batches(Rest, Leaf, RB)].
+
+take_batch([], _Left, _RB, _Bytes, Acc) -> {lists:reverse(Acc), []};
+take_batch(Rest, 0, _RB, _Bytes, Acc) -> {lists:reverse(Acc), Rest};
+take_batch([V | Rest] = All, Left, RB, Bytes, Acc) ->
+    B = byte_size(barrel_docdb_codec_cbor:encode_wire(V)),
+    case Acc =/= [] andalso Bytes + B > RB of
+        true -> {lists:reverse(Acc), All};
+        false -> take_batch(Rest, Left - 1, RB, Bytes + B, [V | Acc])
+    end.
+
+chunks([], _N) -> [];
+chunks(L, N) when length(L) =< N -> [L];
+chunks(L, N) -> {A, B} = lists:split(N, L), [A | chunks(B, N)].
 
 preview_row(Id, error) -> #{id => Id, selected => false};
 preview_row(Id, {ok, {ok, Rows}}) ->

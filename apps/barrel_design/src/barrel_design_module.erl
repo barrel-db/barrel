@@ -5,9 +5,12 @@
 %% These checks run before any instantiation, on the decoded module:
 %%
 %% <ul>
-%% <li>imports: only `barrel_v1.field(i32, i32, i32) -> i32' and
-%%     `barrel_v1.emit(i32, i32, i32, i32)', each at most once;</li>
-%% <li>the map export is a function taking and returning nothing;</li>
+%% <li>imports: only `barrel_v1.field(i32, i32, i32) -> i32',
+%%     `barrel_v1.emit(i32, i32, i32, i32)', `barrel_v1.input(i32, i32)
+%%     -> i32' and `barrel_v1.output(i32, i32)', each at most once;</li>
+%% <li>the export checked has its role's type: a map takes and returns
+%%     nothing, a reducer takes the `rereduce' flag (i32) and returns
+%%     nothing. One module may export both;</li>
 %% <li>exactly one memory, defined in the module, 32-bit, unshared, with
 %%     a declared maximum within the view's page limit;</li>
 %% <li>no start function, no imported memory, table or global, tables
@@ -25,6 +28,9 @@
 -define(FIELD_TYPE, #functype{params = [i32, i32, i32], results = [i32]}).
 -define(EMIT_TYPE, #functype{params = [i32, i32, i32, i32], results = []}).
 -define(MAP_TYPE, #functype{params = [], results = []}).
+-define(INPUT_TYPE, #functype{params = [i32, i32], results = [i32]}).
+-define(OUTPUT_TYPE, #functype{params = [i32, i32], results = []}).
+-define(REDUCE_TYPE, #functype{params = [i32], results = []}).
 
 %% Instruction or type atoms carrying any of these mark a feature a view
 %% guest may not use.
@@ -37,7 +43,8 @@
 %% @doc Check portable bytes against their declared digest, then their
 %% contents (see check/3).
 -spec check_bytes(binary(), binary(), #{export := binary(),
-                                         max_memory_pages := pos_integer()}) ->
+                                         max_memory_pages := pos_integer(),
+                                         role => map | reduce}) ->
     {ok, map()} | {error, term()}.
 check_bytes(Bytes, Digest, _Opts) when byte_size(Bytes) > ?MAX_MODULE_BYTES ->
     {error, {module_too_large, Digest, byte_size(Bytes)}};
@@ -54,12 +61,13 @@ check_bytes(Bytes, Digest, Opts) when is_binary(Bytes) ->
 
 %% @doc Check a decoded module (from bytes or inline WAT).
 -spec check(tuple(), term(), #{export := binary(),
-                               max_memory_pages := pos_integer()}) ->
+                               max_memory_pages := pos_integer(),
+                               role => map | reduce}) ->
     {ok, map()} | {error, term()}.
-check(#module{} = M, Id, #{export := Export, max_memory_pages := MaxPages}) ->
+check(#module{} = M, Id, #{export := Export, max_memory_pages := MaxPages} = Opts) ->
     try
         Imports = imports(M),
-        export(M, Export),
+        export(M, Export, maps:get(role, Opts, map)),
         Pages = memory(M, MaxPages),
         M#module.start =:= undefined orelse throw(start_function),
         M#module.tags =:= [] orelse throw(exception_tags),
@@ -84,19 +92,29 @@ imports(#module{imports = Imports, types = Types}) ->
            (#import{module = <<"barrel_v1">>, name = <<"emit">>, desc = {func, T}}) ->
                 type_of(Types, T) =:= ?EMIT_TYPE orelse throw({bad_signature, emit}),
                 emit;
+           (#import{module = <<"barrel_v1">>, name = <<"input">>, desc = {func, T}}) ->
+                type_of(Types, T) =:= ?INPUT_TYPE orelse throw({bad_signature, input}),
+                input;
+           (#import{module = <<"barrel_v1">>, name = <<"output">>, desc = {func, T}}) ->
+                type_of(Types, T) =:= ?OUTPUT_TYPE orelse throw({bad_signature, output}),
+                output;
            (#import{module = Mod, name = Name}) ->
                 throw({import_not_allowed, Mod, Name})
         end, Imports),
     length(lists:usort(Names)) =:= length(Names) orelse throw(duplicate_import),
     Names.
 
-export(#module{exports = Exports, types = Types, funcs = Funcs, imports = Imports}, Name) ->
+export(#module{exports = Exports, types = Types, funcs = Funcs, imports = Imports}, Name, Role) ->
     case [Idx || #export{name = N, desc = {func, Idx}} <- Exports, N =:= Name] of
         [Idx] ->
             NImported = length([I || #import{desc = {func, _}} = I <- Imports]),
             Idx >= NImported orelse throw({export_is_import, Name}),
             #func{type = T} = lists:nth(Idx - NImported + 1, Funcs),
-            type_of(Types, T) =:= ?MAP_TYPE orelse throw({bad_signature, Name});
+            Want = case Role of
+                map -> ?MAP_TYPE;
+                reduce -> ?REDUCE_TYPE
+            end,
+            type_of(Types, T) =:= Want orelse throw({bad_signature, Name});
         [] ->
             throw({missing_export, Name})
     end.

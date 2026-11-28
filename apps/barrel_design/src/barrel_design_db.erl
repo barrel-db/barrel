@@ -11,7 +11,7 @@
 -module(barrel_design_db).
 -behaviour(gen_server).
 
--export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, pin/5]).
+-export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, pin/6]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -26,7 +26,7 @@ view(Pid, Key) -> call(Pid, {view, Key}).
 list(Pid) -> call(Pid, list).
 
 %% @doc Keep a reader's snapshot as a cursor of this database instance.
-pin(Pid, Inst, Vid, Gen, Snap) -> call(Pid, {pin, Inst, Vid, Gen, Snap}).
+pin(Pid, Inst, Vid, Gen, Snap, Modules) -> call(Pid, {pin, Inst, Vid, Gen, Snap, Modules}).
 
 %% A process that stopped on its own (a database left without designs)
 %% answers `worker_gone': the caller may start a new one.
@@ -110,10 +110,10 @@ handle_call(Msg, From, #{phase := waiting} = S) ->
         {noreply, S1} -> {reply, {error, db_not_open}, S1};
         {stop, Reason, S1} -> {stop, Reason, {error, db_not_open}, S1}
     end;
-handle_call({pin, Inst, Vid, Gen, Snap}, _From, #{db := Db, instance := Inst} = S) ->
+handle_call({pin, Inst, Vid, Gen, Snap, Mods}, _From, #{db := Db, instance := Inst} = S) ->
     ok = barrel_design_cursor:evict(Db, app_env(max_cursors, 256)),
-    {reply, {ok, barrel_design_cursor:insert(Db, Inst, Vid, Gen, Snap)}, S};
-handle_call({pin, _, _, _, _}, _From, S) ->
+    {reply, {ok, barrel_design_cursor:insert(Db, Inst, Vid, Gen, Snap, Mods)}, S};
+handle_call({pin, _, _, _, _, _}, _From, S) ->
     {reply, {error, unavailable}, S};
 handle_call({install, Design, Modules}, _From, S) ->
     case do_install(Design, Modules, S) of
@@ -252,13 +252,16 @@ reply(#{name := Name, version := Ver, views := Vs}, Outcome, #{views := Views}) 
 %% Every referenced module must come with its bytes or already be
 %% stored, and pass admission for every view that uses it.
 check_modules(#{views := Views}, Modules, Db) ->
-    Uses = [{D, E, maps:get(max_memory_pages, L)}
-            || #{map := #{module := D, export := E}, limits := L} <- maps:values(Views)],
-    lists:foldl(fun({D, Export, Pages}, ok) ->
+    Uses = [{D, E, maps:get(max_memory_pages, L), map}
+            || #{map := #{module := D, export := E}, limits := L} <- maps:values(Views)]
+        ++ [{D, E, maps:get(max_memory_pages, L), reduce}
+            || #{reduce := #{module := D, export := E}, limits := L} <- maps:values(Views)],
+    lists:foldl(fun({D, Export, Pages, Role}, ok) ->
                         case module_source(D, Modules, Db) of
                             {ok, Bytes} ->
                                 case barrel_design_module:check_bytes(
-                                         Bytes, D, #{export => Export, max_memory_pages => Pages}) of
+                                         Bytes, D, #{export => Export, max_memory_pages => Pages,
+                                                     role => Role}) of
                                     {ok, _} -> ok;
                                     {error, _} = E -> E
                                 end;
@@ -285,9 +288,16 @@ store_modules(Design, Modules, Db) ->
         end
     end, barrel_design_manifest:modules(Design)).
 
-%% Drop module bytes no installed design references.
-gc_modules(#{db := Db, designs := Designs}) ->
-    Used = lists:usort(lists:append([barrel_design_manifest:modules(D) || D <- maps:values(Designs)])),
+%% Drop module bytes nothing can run any more: not an installed design,
+%% not a generation a view still serves or builds (an upgrade keeps the
+%% old one until the new one has caught up), not an open cursor.
+gc_modules(#{db := Db, designs := Designs, views := Views, store := Store}) ->
+    Gens = lists:append([[Def || #{def := Def} <- [maps:get(current, St), maps:get(building, St)]]
+                         || #{vid := Vid} <- maps:values(Views),
+                            {ok, St} <- [barrel_design_index:read_state(Store, Vid)]]),
+    Used = lists:usort(lists:append([barrel_design_manifest:modules(D) || D <- maps:values(Designs)]
+                                    ++ [barrel_design_manifest:view_modules(Def) || Def <- Gens]
+                                    ++ [barrel_design_cursor:modules(Db)])),
     {ok, Stored} = barrel_design_catalog:modules(Db),
     [ok = barrel_design_catalog:delete_module(Db, D) || D <- Stored, not lists:member(D, Used)],
     ok.

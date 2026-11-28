@@ -839,28 +839,40 @@ bql_error_body(BqlError) ->
     json:encode(WithLoc).
 
 %% The fold stops at max_rows (one extra row proves more exist) or at the
-%% deadline, checked per row and once more before the meta line.
+%% deadline, checked per row and once more before the meta line. The
+%% request's deadline is fixed here once: `deadline_ms' as an absolute
+%% deadline passed to the fold, which bounds every page it reads and
+%% every row it hands over; without one, a source's own default applies.
+%% A row not written is handed back with `stop_before', so a
+%% continuation resumes at it.
 run_query(Db, Bql, QOpts, Emit) ->
-    FoldOpts = maps:without([subscribe, max_rows, deadline_ms, row_bound,
-                             embedding_meta], QOpts),
+    FoldOpts0 = maps:without([subscribe, max_rows, deadline_ms, row_bound,
+                              embedding_meta], QOpts),
     MaxRows = maps:get(max_rows, QOpts, infinity),
     Deadline = deadline_at(maps:get(deadline_ms, QOpts, undefined)),
+    FoldOpts = case Deadline of
+        infinity -> FoldOpts0;
+        _ -> FoldOpts0#{deadline => Deadline}
+    end,
     Result = barrel:query_fold(Db, Bql, FoldOpts#{chunk_size => 100},
         fun(Row, N) ->
             case {past(Deadline), N >= MaxRows} of
-                {true, _} -> {stop, {deadline, N}};
-                {false, true} -> {stop, {max_rows, N}};
+                {true, _} -> {stop_before, {deadline, N}};
+                {false, true} -> {stop_before, {max_rows, N}};
                 {false, false} ->
                     case Emit(#{row => Row}) of
                         ok -> {ok, N + 1};
-                        {error, _} -> {stop, {gone, N}}
+                        {error, _} -> {stop_before, {gone, N}}
                     end
             end
         end,
         0),
     case Result of
-        {ok, {deadline, _}, _Meta} ->
-            _ = Emit(#{error => <<"deadline">>}),
+        {timeout, _N, Meta} ->
+            _ = Emit(deadline_line(Meta)),
+            ok;
+        {ok, {deadline, _}, Meta} ->
+            _ = Emit(deadline_line(Meta)),
             ok;
         {ok, {gone, _}, _Meta} ->
             ok;
@@ -876,10 +888,21 @@ run_query(Db, Bql, QOpts, Emit) ->
                     _ = Emit(#{meta => Out}),
                     ok
             end;
+        {error, {timeout, Meta}} when is_map(Meta) ->
+            %% a plan that cannot resume: no continuation
+            _ = Emit(deadline_line(maps:remove(continuation, Meta))),
+            ok;
         {error, Reason} ->
             _ = Emit(#{error => err_bin(Reason)}),
             ok
     end.
+
+%% The deadline is reported in-band after the 200, with a continuation
+%% when the read can resume.
+deadline_line(#{continuation := C}) when is_binary(C) ->
+    #{error => <<"deadline">>, continuation => base64:encode(C, #{mode => urlsafe})};
+deadline_line(_Meta) ->
+    #{error => <<"deadline">>}.
 
 with_embedding(Out, #{embedding_meta := Emb}) when map_size(Emb) > 0 ->
     Out#{embedding => Emb};
@@ -895,8 +918,12 @@ past(At) -> erlang:monotonic_time(millisecond) >= At.
 %% `bound': limit_reached when the cap cut the stream, more rows exist, or
 %% the statement's own LIMIT/k was filled; exhausted otherwise.
 query_meta(Meta, {max_rows, N}, _Bound) ->
-    observed(Meta, #{has_more => true, count => N,
-                     bound => <<"limit_reached">>});
+    Base = #{has_more => true, count => N, bound => <<"limit_reached">>},
+    observed(Meta, case maps:get(continuation, Meta, undefined) of
+                       C when is_binary(C) ->
+                           Base#{continuation => base64:encode(C, #{mode => urlsafe})};
+                       _ -> Base
+                   end);
 query_meta(Meta, N, Bound) ->
     HasMore = maps:get(has_more, Meta, false),
     Base = #{has_more => HasMore,

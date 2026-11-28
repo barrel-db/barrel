@@ -255,7 +255,7 @@ preview_wat(_Config) ->
           #{id := <<"b">>, selected := false},
           #{id := <<"c">>, rows := []}]} =
         barrel_design:preview({wat, file_text("by_customer.wat")}, View, Docs),
-    {error, {rejected_module, preview, {memory_pages, 2, 1}}} =
+    {error, {rejected_module, _Digest, {memory_pages, 2, 1}}} =
         barrel_design:preview({wat, "(module (memory 2 2) (func (export \"map\")))"},
                               View#{map => #{fields => []}}, Docs).
 
