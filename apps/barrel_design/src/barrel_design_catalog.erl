@@ -36,7 +36,7 @@ has_statements(Db) ->
 -spec designs(binary()) -> {ok, #{binary() => map()}} | {error, term()}.
 designs(Db) ->
     case barrel_docdb:fold_local_docs(Db, ?DESIGN,
-            fun(_Id, #{<<"design">> := D = #{name := Name}}, Acc) -> Acc#{Name => D};
+            fun(_Id, #{<<"design">> := D = #{name := Name}}, Acc) -> Acc#{Name => current(D)};
                (_Id, _Other, Acc) -> Acc
             end, #{}) of
         {ok, Designs} -> {ok, Designs};
@@ -46,8 +46,21 @@ designs(Db) ->
 -spec design(binary(), binary()) -> {ok, map()} | {error, not_found}.
 design(Db, Name) ->
     case barrel_docdb:get_local_doc(Db, <<?DESIGN/binary, Name/binary>>) of
-        {ok, #{<<"design">> := D}} -> {ok, D};
+        {ok, #{<<"design">> := D}} -> {ok, current(D)};
         _ -> {error, not_found}
+    end.
+
+%% A design stored by an earlier release, normalized again: new keys get
+%% their defaults, so it compares equal to its own manifest submitted
+%% today. Normalization is idempotent; a design it refuses is kept as
+%% stored.
+current(Stored) ->
+    case barrel_design_manifest:normalize(Stored) of
+        {ok, D} -> D;
+        {error, Why} ->
+            logger:warning("barrel_design: stored design ~s kept as is: ~p",
+                           [maps:get(name, Stored, <<"?">>), Why]),
+            Stored
     end.
 
 -spec put_design(binary(), map()) -> ok | {error, term()}.

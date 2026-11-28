@@ -121,6 +121,10 @@ list(Db) ->
 %% key components (0, the default, for one total; `exact' for whole
 %% keys); `max_scan' bounds the rows one call folds.
 %%
+%% A view with `build => on_first_read' is not built at install: its
+%% first query answers `{error, {building, Checkpoint}}' and starts it,
+%% and a refresh or a `wait_for' read starts it and waits.
+%%
 %% `freshness': `stale' (default) answers from the last complete
 %% generation at once; `{wait_for, Checkpoint}' first waits, up to
 %% `timeout_ms' (default 1000), until the view covers that database
@@ -151,7 +155,15 @@ query(Db, {Design, View}, Opts) when is_binary(Db), is_map(Opts) ->
                     resume(Entry, maps:get(continuation, Opts), Opts);
                 {ok, #{pid := Pid} = Entry} ->
                     case freshness(Pid, Opts) of
-                        ok -> first_page(Entry, Opts);
+                        ok ->
+                            case first_page(Entry, Opts) of
+                                {error, {building, _}} = Building ->
+                                    %% a dormant view starts on its first query
+                                    ok = barrel_design_view:start(Pid),
+                                    Building;
+                                Result ->
+                                    Result
+                            end;
                         {error, _} = Error -> Error
                     end;
                 {error, _} = Error -> Error

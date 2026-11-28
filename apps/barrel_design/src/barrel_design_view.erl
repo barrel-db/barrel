@@ -18,7 +18,7 @@
 -module(barrel_design_view).
 -behaviour(gen_server).
 
--export([start_link/1, wait_for/3, refresh/2, rebuild/1, set_definition/4, status/1]).
+-export([start_link/1, wait_for/3, refresh/2, rebuild/1, set_definition/4, status/1, start/1]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -51,6 +51,12 @@ set_definition(Pid, Def, Sig, Version) ->
 status(Pid) ->
     gen_server:call(Pid, status, 30000).
 
+%% @doc Start building a view that has never been built (`build =>
+%% on_first_read'); a view already started ignores it.
+-spec start(pid()) -> ok.
+start(Pid) ->
+    gen_server:cast(Pid, start).
+
 request(Pid, Msg, Deadline) ->
     Timeout = max(0, Deadline - now_ms()) + 1000,
     try gen_server:call(Pid, Msg, Timeout)
@@ -75,51 +81,65 @@ init(#{db := Db, store := Store, design := D, view := V, instance := Inst,
           runtime => #{}},
     {ok, S, {continue, {load, Def, Sig, Ver}}}.
 
+%% A view that has never started stays dormant: no ticks, no feed
+%% reads. State persisted before `started' existed belongs to a view
+%% that was built at install, so it counts as started.
 handle_continue({load, Def, Sig, Ver}, #{store := Store, vid := Vid} = S) ->
     State = case barrel_design_index:read_state(Store, Vid) of
-        {ok, Persisted} -> Persisted;
+        {ok, Persisted} -> maps:merge(#{started => true}, Persisted);
         not_found ->
             #{design => maps:get(design, S), view => maps:get(view, S),
-              instance => maps:get(instance, S),
+              instance => maps:get(instance, S), started => maps:get(build, Def, eager) =:= eager,
               current => cursor(1, Def, Sig, Ver), building => undefined, next_gen => 2}
     end,
     S1 = S#{state => State},
     {S2, _} = define(Def, Sig, Ver, S1),
     S3 = purge_check(S2),
     ok = persist([], S3),
-    self() ! tick,
+    _ = started(S3) andalso (self() ! tick),
     {noreply, S3}.
 
 handle_call({wait_for, #{instance_id := Inst, last_seq := Seq}, Deadline}, From,
             #{instance := Inst} = S) when is_binary(Seq) ->
-    add_waiter({From, Seq, Deadline}, S, false);
+    add_waiter({From, Seq, Deadline}, ensure_started(S), false);
 handle_call({wait_for, #{instance_id := _}, _}, _From, S) ->
     {reply, {error, wrong_source}, S};
 handle_call({wait_for, Target, _}, _From, S) ->
     {reply, {error, {invalid_target, Target}}, S};
 handle_call({refresh, Deadline}, From, #{db := Db, instance := Inst} = S) ->
     case barrel_docdb:db_observed_version(Db) of
-        {ok, #{instance_id := Inst, last_seq := Seq}} -> add_waiter({From, Seq, Deadline}, S, true);
+        {ok, #{instance_id := Inst, last_seq := Seq}} ->
+            add_waiter({From, Seq, Deadline}, ensure_started(S), true);
         {ok, _} -> {reply, {error, wrong_source}, S};
         {error, _} = Error -> {reply, Error, S}
     end;
-handle_call(rebuild, _From, #{state := #{current := Cur}} = S) ->
+handle_call(rebuild, _From, #{state := #{current := Cur}} = S0) ->
+    S = ensure_started(S0),
     #{def := Def, signature := Sig, version := Ver} = Cur,
     S1 = start_building(Def, Sig, Ver, S),
     ok = persist([], S1),
     {reply, {ok, building_gen(S1)}, wake(S1)};
 handle_call({set_definition, Def, Sig, Ver}, _From, S) ->
     {S1, Outcome} = define(Def, Sig, Ver, S),
-    ok = persist([], S1),
-    {reply, {ok, Outcome}, wake(S1)};
+    S2 = case maps:get(build, Def, eager) of
+        eager -> ensure_started(S1);
+        on_first_read -> S1
+    end,
+    ok = persist([], S2),
+    {reply, {ok, Outcome}, wake(S2)};
 handle_call(status, _From, S) ->
     {reply, status_of(S), S}.
 
+handle_cast(start, S) ->
+    {noreply, ensure_started(S)};
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info(tick, S) ->
-    step(S#{timer := undefined});
+    case started(S) of
+        true -> step(S#{timer := undefined});
+        false -> {noreply, S#{timer := undefined}}
+    end;
 handle_info(check_waiters, S) ->
     {noreply, answer(S)};
 handle_info({'EXIT', _Pid, normal}, S) ->
@@ -138,6 +158,20 @@ terminate(_Reason, _S) ->
 %%====================================================================
 %% Definitions and generations
 %%====================================================================
+
+started(#{state := State}) -> maps:get(started, State, true).
+
+%% The first query, refresh, wait or rebuild of a dormant view starts it;
+%% it stays started across restarts.
+ensure_started(#{state := State} = S) ->
+    case started(S) of
+        true -> S;
+        false ->
+            S1 = S#{state := State#{started => true}},
+            ok = persist([], S1),
+            self() ! tick,
+            S1
+    end.
 
 cursor(Gen, Def, Sig, Ver) ->
     #{gen => Gen, def => Def, signature => Sig, version => Ver,
@@ -433,8 +467,13 @@ answer(#{waiters := Ws, instance := Inst, state := #{current := Cur}} = S) ->
 
 status_of(#{state := #{current := Cur, building := B}, instance := Inst} = S) ->
     Errors = error_count(Cur, S),
+    Status = case {started(S), Cur} of
+        {false, _} -> dormant;
+        {true, #{complete := true}} -> complete;
+        {true, _} -> building
+    end,
     Base = #{generation => maps:get(gen, Cur),
-             status => case Cur of #{complete := true} -> complete; _ -> building end,
+             status => Status,
              checkpoint => #{instance_id => Inst, last_seq => maps:get(checkpoint, Cur)},
              signature => binary:encode_hex(maps:get(signature, Cur), lowercase),
              version => maps:get(version, Cur),

@@ -76,7 +76,7 @@ normalize(Other) ->
     {error, {invalid_design, Other}}.
 
 view(Name, View) when is_map(View) ->
-    V = keys(View, [select, key, value, reduce, map, limits, title]),
+    V = keys(View, [select, key, value, reduce, map, limits, title, build]),
     Select = case get(select, V) of
         S when is_binary(S) -> S;
         S -> throw({invalid_select, Name, S})
@@ -92,7 +92,7 @@ view(Name, View) when is_map(View) ->
     check_reduce(Name, Reduce, Value),
     Limits = limits(Name, maps:get(limits, V, #{})),
     Base = #{select => Select, map => Map, key => Key, value => Value,
-             reduce => Reduce, limits => Limits},
+             reduce => Reduce, limits => Limits, build => build(Name, maps:get(build, V, eager))},
     case maps:find(title, V) of
         {ok, T} -> Base#{title => text(T, {Name, title})};
         error -> Base
@@ -140,6 +140,9 @@ field(Name, F) when is_map(F) ->
 field(Name, F) ->
     throw({invalid_field, Name, F}).
 
+%% A normalized key normalizes to itself.
+key_spec(Name, Map, {array, Parts}) when is_list(Parts) -> key_spec(Name, Map, Parts);
+key_spec(Name, Map, {scalar, Part}) when is_map(Part) -> key_spec(Name, Map, Part);
 key_spec(Name, Map, Parts) when is_list(Parts), Parts =/= [],
                                 length(Parts) =< ?MAX_KEY_PARTS ->
     Comps = [key_part(Name, Map, P) || P <- Parts],
@@ -189,6 +192,13 @@ value_spec(Name, _Wasm, V) when is_map(V) ->
     #{type => value_type(Name, maps:get(type, M, any))};
 value_spec(Name, _Map, V) ->
     throw({invalid_value, Name, V}).
+
+%% When a view's index is first built: at install (`eager') or on its
+%% first query, refresh or wait (`on_first_read'). Not part of the
+%% signature: it never changes the rows.
+build(_Name, B) when B =:= eager; B =:= <<"eager">> -> eager;
+build(_Name, B) when B =:= on_first_read; B =:= <<"on_first_read">> -> on_first_read;
+build(Name, B) -> throw({invalid_build, Name, B}).
 
 reduce(_Name, R) when R =:= none; R =:= <<"none">> -> none;
 reduce(_Name, R) when R =:= '_sum'; R =:= <<"_sum">> -> '_sum';
