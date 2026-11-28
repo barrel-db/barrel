@@ -7,7 +7,7 @@
 -module(barrel_design).
 
 -export([install/3, uninstall/2, list/1, module/1]).
--export([query/3, refresh/2, refresh/3, rebuild/2, status/2]).
+-export([query/3, release_cursor/2, refresh/2, refresh/3, rebuild/2, status/2]).
 -export([preview/3]).
 
 -define(DEFAULT_TIMEOUT, 1000).
@@ -127,16 +127,28 @@ list(Db) ->
 %%
 %% Returns rows and `#{generation, checkpoint, status, continuation}'.
 %% Before the first build completes: `{error, {building, Checkpoint}}'.
-%% A continuation from a generation that has since been replaced:
-%% `{error, stale_cursor}'.
+%%
+%% A page followed by more pins its snapshot in a cursor: later pages,
+%% read with its `continuation', see the same checkpoint and generation
+%% even while the view moves on or switches generation. A continuation
+%% resumes only the read it came from (same view, instance and selecting
+%% options; timing and budget options may differ) on the node that
+%% issued it, else `{error, invalid_continuation}'. A cursor unused for
+%% `cursor_ttl_ms' (default 30000) or evicted beyond `max_cursors' per
+%% database (default 256) answers `{error, stale_cursor}'. `pin => true'
+%% keeps the cursor even for a last page and adds `page_start', a token
+%% for the first row of the page; release_cursor/2 frees a cursor early.
 -spec query(binary(), view_ref(), map()) -> {ok, [map()], map()} | {error, term()}.
 query(Db, {Design, View}, Opts) when is_binary(Db), is_map(Opts) ->
     case authorize(Db, Opts) of
         ok ->
             case view_entry(Db, Design, View) of
+                {ok, Entry} when is_map_key(continuation, Opts) ->
+                    %% the cursor's snapshot fixes what the read sees
+                    resume(Entry, maps:get(continuation, Opts), Opts);
                 {ok, #{pid := Pid} = Entry} ->
                     case freshness(Pid, Opts) of
-                        ok -> read(Entry, Opts);
+                        ok -> first_page(Entry, Opts);
                         {error, _} = Error -> Error
                     end;
                 {error, _} = Error -> Error
@@ -162,30 +174,173 @@ freshness(_Pid, #{freshness := stale}) -> ok;
 freshness(_Pid, #{freshness := Other}) -> {error, {invalid_freshness, Other}};
 freshness(_Pid, _Opts) -> ok.
 
-read(#{store := Store, vid := Vid, instance := Inst}, Opts) ->
+%% A page that may be followed pins its snapshot as a cursor, so every
+%% later page reads the same checkpoint and generation; `pin => true'
+%% keeps it even for a single page and returns `page_start'.
+first_page(#{store := Store} = Entry, Opts) ->
     try barrel_design_store:snapshot(Store) of
         {ok, Snap} ->
-            try
-                case barrel_design_index:read_state(Store, Vid, Snap) of
-                    {ok, #{current := #{complete := true, gen := G, def := Def, checkpoint := Cp}}} ->
-                        Opts1 = with_pushdown(Def, Opts),
-                        case barrel_design_index:query(Store, Snap, Vid, G, Def, Opts1) of
-                            {ok, Rows, Meta} ->
-                                {ok, Rows, Meta#{generation => G, status => complete,
-                                                 checkpoint => #{instance_id => Inst, last_seq => Cp}}};
-                            {error, _} = Error -> Error
-                        end;
-                    {ok, #{current := #{checkpoint := Cp}}} ->
-                        {error, {building, #{instance_id => Inst, last_seq => Cp}}};
-                    not_found ->
-                        {error, {building, #{instance_id => Inst, last_seq => <<0:96>>}}}
-                end
-            after
-                barrel_design_store:release(Snap)
+            case page(Entry, Snap, any, #{}, Opts) of
+                {ok, Rows, Meta, Ctx} ->
+                    case maps:is_key(next, Ctx) orelse maps:get(pin, Opts, false) of
+                        true ->
+                            case pin(Entry, Ctx, Snap) of
+                                {ok, Id} -> {ok, Rows, with_tokens(Entry, Meta, Id, Ctx, Opts)};
+                                {error, _} = Error -> barrel_design_store:release(Snap), Error
+                            end;
+                        false ->
+                            barrel_design_store:release(Snap),
+                            {ok, Rows, Meta}
+                    end;
+                {error, _} = Error ->
+                    barrel_design_store:release(Snap),
+                    Error
             end;
         {error, _} = Error -> Error
     catch
         error:badarg -> {error, unavailable}
+    end.
+
+resume(#{instance := Inst, design := D, view := V, vid := Vid} = Entry, Token, Opts) ->
+    case barrel_design_token:decode(Token) of
+        {ok, #{<<"i">> := Inst, <<"d">> := D, <<"w">> := V, <<"c">> := Id, <<"g">> := G,
+               <<"h">> := Hash, <<"n">> := Now, <<"p">> := P}} ->
+            case barrel_design_cursor:lookup(Id) of
+                {ok, #{vid := Vid, instance := Inst, gen := G, snap := Snap}} ->
+                    try page(Entry, Snap, G, (position(P))#{now => Now, hash => Hash}, Opts) of
+                        {ok, Rows, Meta, Ctx} ->
+                            Keep = maps:is_key(next, Ctx) orelse maps:get(pin, Opts, false),
+                            _ = Keep orelse barrel_design_cursor:release(Id),
+                            {ok, Rows, with_tokens(Entry, Meta, Id, Ctx, Opts)};
+                        {error, _} = Error ->
+                            Error
+                    catch
+                        error:badarg -> {error, stale_cursor}
+                    end;
+                _ ->
+                    {error, stale_cursor}
+            end;
+        {ok, _} ->
+            {error, invalid_continuation};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% One page under Snap. Gen is the cursor's generation, or `any' for a
+%% first page, which takes the current one.
+page(#{vid := Vid, store := Store, instance := Inst}, Snap, Gen, Resume, Opts) ->
+    case barrel_design_index:read_state(Store, Vid, Snap) of
+        {ok, #{current := #{complete := true, gen := G, def := Def, checkpoint := Cp}}}
+          when Gen =:= any; Gen =:= G ->
+            Hash = shape_hash(Def, Opts),
+            case maps:get(hash, Resume, Hash) of
+                Hash ->
+                    Position = maps:without([now, hash], Resume),
+                    IOpts = (with_pushdown(Def, Opts))#{position => Position},
+                    IOpts1 = case Resume of
+                        #{now := Now} -> IOpts#{now => Now};
+                        _ -> IOpts
+                    end,
+                    case barrel_design_index:query(Store, Snap, Vid, G, Def, IOpts1) of
+                        {ok, Rows, IMeta} ->
+                            Meta = #{generation => G, status => complete,
+                                     checkpoint => #{instance_id => Inst, last_seq => Cp}},
+                            {ok, Rows, Meta, progress(IMeta#{gen => G, hash => Hash})};
+                        {error, _} = Error ->
+                            Error
+                    end;
+                _ ->
+                    {error, invalid_continuation}
+            end;
+        {ok, #{current := #{gen := _}}} when Gen =/= any ->
+            {error, stale_cursor};
+        {ok, #{current := #{checkpoint := Cp}}} ->
+            {error, {building, #{instance_id => Inst, last_seq => Cp}}};
+        not_found ->
+            {error, {building, #{instance_id => Inst, last_seq => <<0:96>>}}}
+    end.
+
+%% A next position is kept only when it is ahead of where the page
+%% started, so following continuations never repeats a position.
+progress(#{next := Next, start := Start} = Ctx) ->
+    case barrel_design_index:resume_key(Next, Start) > Start
+         orelse maps:get(group, Next, undefined) =/= maps:get(group, Ctx, undefined) of
+        true -> Ctx;
+        false -> maps:remove(next, Ctx)
+    end;
+progress(Ctx) ->
+    Ctx.
+
+pin(#{worker := Worker, instance := Inst, vid := Vid}, #{gen := G}, Snap) ->
+    case barrel_design_db:pin(Worker, Inst, Vid, G, Snap) of
+        {ok, Id} -> {ok, Id};
+        {error, _} -> {error, unavailable}
+    end.
+
+with_tokens(Entry, Meta, Id, #{start := Start, group := Group} = Ctx, Opts) ->
+    M1 = case Ctx of
+        #{next := Next} -> Meta#{continuation => token(Entry, Id, Ctx, Next)};
+        _ -> Meta
+    end,
+    case maps:get(pin, Opts, false) of
+        true -> M1#{page_start => token(Entry, Id, Ctx, #{start => Start, group => Group})};
+        false -> M1
+    end.
+
+token(#{instance := Inst, design := D, view := V}, Id, #{gen := G, hash := Hash, now := Now}, Pos) ->
+    barrel_design_token:encode(#{<<"i">> => Inst, <<"d">> => D, <<"w">> => V, <<"c">> => Id,
+                                 <<"g">> => G, <<"h">> => {bytes, Hash}, <<"n">> => Now,
+                                 <<"p">> => position_fields(Pos)}).
+
+position_fields(Pos) ->
+    P = case Pos of
+        #{start := K} -> #{<<"s">> => {bytes, K}};
+        #{after_key := K} -> #{<<"a">> => {bytes, K}}
+    end,
+    case maps:get(group, Pos, undefined) of
+        undefined -> P;
+        {GKey, {Tag, N}} -> P#{<<"r">> => [bytesify(GKey), atom_to_binary(Tag), N]}
+    end.
+
+position(P) ->
+    Base = case P of
+        #{<<"s">> := K} -> #{start => K};
+        #{<<"a">> := K} -> #{after_key => K};
+        _ -> #{}
+    end,
+    case P of
+        #{<<"r">> := [GKey, Tag, N]} when Tag =:= <<"sum">>; Tag =:= <<"count">> ->
+            Base#{group => {GKey, {binary_to_existing_atom(Tag), N}}};
+        _ -> Base
+    end.
+
+%% Strings of a carried group key go as byte strings: a text value need
+%% not be valid UTF-8, and both decode to the same binary.
+bytesify(B) when is_binary(B) -> {bytes, B};
+bytesify(L) when is_list(L) -> [bytesify(E) || E <- L];
+bytesify(Other) -> Other.
+
+%% The options that select or shape rows, with the view's defaults: a
+%% token resumes only the read it came from. Timing and budget options
+%% (deadline, timeout_ms, freshness, max_scan, limit, pin) stay out.
+shape_hash(#{reduce := R}, Opts) ->
+    Reduce = maps:get(reduce, Opts, R =/= none),
+    Shape = #{reduce => Reduce,
+              group_level => case Reduce of
+                                 true -> maps:get(group_level, Opts, 0);
+                                 false -> none
+                             end,
+              inclusive_end => maps:get(inclusive_end, Opts, true),
+              select => maps:with([key, start_key, end_key, key_prefix, where], Opts)},
+    binary:part(crypto:hash(sha256, term_to_binary(Shape, [deterministic])), 0, 16).
+
+%% @doc Release a cursor before its time-to-live: the read it served is
+%% over. A token already expired or released is fine.
+-spec release_cursor(binary(), binary()) -> ok.
+release_cursor(_Db, Token) ->
+    case barrel_design_token:decode(Token) of
+        {ok, #{<<"c">> := Id}} -> barrel_design_cursor:release(Id);
+        _ -> ok
     end.
 
 %% BQL conditions (from the `view' source) narrow the scan.
@@ -248,10 +403,11 @@ status(Db, {Design, View}) ->
 
 view_entry(Db, Design, View) ->
     case attached(Db) of
-        {ok, #{views := Views, store := Store, instance := Inst}} ->
+        {ok, #{views := Views, store := Store, instance := Inst, pid := Worker}} ->
             case maps:find({Design, View}, Views) of
                 {ok, #{pid := Pid, vid := Vid}} ->
-                    {ok, #{pid => Pid, vid => Vid, store => Store, instance => Inst}};
+                    {ok, #{pid => Pid, vid => Vid, store => Store, instance => Inst,
+                           design => Design, view => View, worker => Worker}};
                 error -> {error, {unknown_view, Design, View}}
             end;
         {error, not_found} ->

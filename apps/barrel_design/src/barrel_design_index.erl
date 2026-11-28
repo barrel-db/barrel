@@ -16,7 +16,7 @@
 
 -export([view_id/2, state_key/1, read_state/2, read_state/3, state_op/2]).
 -export([doc_ops/6, reverse_keys/3, generation_ranges/2]).
--export([query/6, bounds_for/2]).
+-export([query/6, bounds_for/2, resume_key/2]).
 
 -define(MAX_LIMIT, 10000).
 -define(DEFAULT_LIMIT, 100).
@@ -163,54 +163,61 @@ min_upper(A, B) -> min(A, B).
 %% Snap, the snapshot the caller read the view state with. `reduce'
 %% totals with the view's reducer, grouped by the first `group_level'
 %% key components (`exact' for whole keys); `limit' rows or groups per
-%% call; a continuation resumes in the same generation.
+%% call; `max_scan' rows folded per call, expired ones included.
+%%
+%% `position' resumes a read at a position an earlier page returned, and
+%% `now' fixes the instant expiry is judged at. The meta carries `start',
+%% the position of this page's first row, `next', the position after it
+%% when more may follow, and `now'.
 -spec query(barrel_design_store:store(), rocksdb:snapshot_handle(), binary(),
             non_neg_integer(), map(), map()) ->
     {ok, [map()], map()} | {error, term()}.
 query(Store, Snap, V, G, View, Opts) ->
-    case decode_cont(maps:get(continuation, Opts, undefined), G) of
-        {error, _} = Error -> Error;
-        {ok, Cont} ->
-            Now = case Cont of
-                #{now := N} -> N;
-                _ -> erlang:system_time(millisecond)
+    Pos = maps:get(position, Opts, #{}),
+    Now = maps:get(now, Opts, erlang:system_time(millisecond)),
+    Limit = case maps:get(limit, Opts, ?DEFAULT_LIMIT) of
+        L when is_integer(L), L >= 1 -> min(L, ?MAX_LIMIT);
+        _ -> invalid
+    end,
+    Reduce = reduce_mode(View, Opts),
+    case {Reduce, bounds_for(View, Opts)} of
+        _ when Limit =:= invalid -> {error, {invalid_limit, maps:get(limit, Opts)}};
+        {{error, _} = E, _} -> E;
+        {_, {error, _} = E} -> E;
+        {_, {ok, {Lower, Upper}}} ->
+            Prefix = row_prefix(V, G),
+            PLow = <<Prefix/binary, Lower/binary>>,
+            PHigh = case Upper of
+                infinity -> barrel_design_key:after_prefix(Prefix);
+                _ -> <<Prefix/binary, Upper/binary>>
             end,
-            Limit = case maps:get(limit, Opts, ?DEFAULT_LIMIT) of
-                L when is_integer(L), L >= 1 -> min(L, ?MAX_LIMIT);
-                _ -> invalid
-            end,
-            Reduce = reduce_mode(View, Opts),
-            case {Reduce, bounds_for(View, Opts)} of
-                _ when Limit =:= invalid -> {error, {invalid_limit, maps:get(limit, Opts)}};
-                {{error, _} = E, _} -> E;
-                {_, {error, _} = E} -> E;
-                {_, {ok, {Lower, Upper}}} ->
-                    Prefix = row_prefix(V, G),
-                    PLow = <<Prefix/binary, Lower/binary>>,
-                    PHigh = case Upper of
-                        infinity -> barrel_design_key:after_prefix(Prefix);
-                        _ -> <<Prefix/binary, Upper/binary>>
+            Start = max(PLow, resume_key(Pos, PLow)),
+            Group0 = maps:get(group, Pos, undefined),
+            Base = #{start => Start, group => Group0, now => Now},
+            case Start >= PHigh of
+                true -> {ok, [], Base};
+                false ->
+                    Ctx = #{prefix => Prefix, now => Now, limit => Limit,
+                            scan => maps:get(max_scan, Opts, ?DEFAULT_SCAN)},
+                    Result = case Reduce of
+                        false -> read_rows(Store, Start, PHigh, Ctx, Snap);
+                        {true, Fun, Level} ->
+                            read_groups(Store, Start, PHigh, Ctx#{fn => Fun, level => Level},
+                                        Group0, Snap)
                     end,
-                    %% the byte successor of a key is the key followed by 0
-                    Start = case Cont of
-                        #{start := S} -> max(PLow, S);
-                        #{after_key := AK} -> max(PLow, <<AK/binary, 0>>);
-                        _ -> PLow
-                    end,
-                    case Start >= PHigh of
-                        true -> {ok, [], #{}};
-                        false ->
-                            Ctx = #{prefix => Prefix, now => Now, limit => Limit, g => G,
-                                    scan => maps:get(max_scan, Opts, ?DEFAULT_SCAN)},
-                            case Reduce of
-                                false -> read_rows(Store, Start, PHigh, Ctx, Snap);
-                                {true, Fun, Level} ->
-                                    read_groups(Store, Start, PHigh, Ctx#{fn => Fun, level => Level},
-                                                maps:get(group, Cont, undefined), Snap)
-                            end
+                    case Result of
+                        {ok, Rows, Meta} -> {ok, Rows, maps:merge(Base, Meta)};
+                        {error, _} = Error -> Error
                     end
             end
     end.
+
+%% The first key a position resumes at: `start' is inclusive, `after'
+%% the byte successor of a key (the key followed by 0).
+-spec resume_key(map(), binary()) -> binary().
+resume_key(#{start := S}, _Default) -> S;
+resume_key(#{after_key := K}, _Default) -> <<K/binary, 0>>;
+resume_key(_, Default) -> Default.
 
 reduce_mode(#{reduce := R}, Opts) ->
     case maps:get(reduce, Opts, R =/= none) of
@@ -224,38 +231,44 @@ reduce_mode(#{reduce := R}, Opts) ->
             end
     end.
 
-read_rows(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit, g := G}, Snap) ->
+read_rows(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
+                                 scan := Scan}, Snap) ->
     PLen = byte_size(Prefix),
-    Fold = fun(K, Val, {N, Acc, _Last}) ->
-        case binary_to_term(Val) of
+    Fold = fun(K, Val, {Scanned, N, Acc, _Last}) ->
+        Scanned1 = Scanned + 1,
+        {N1, Acc1} = case binary_to_term(Val) of
             {_, Exp} when is_integer(Exp), Exp > 0, Exp =< Now ->
-                {ok, {N, Acc, K}};
+                {N, Acc};
             {Value, _} ->
                 <<_:PLen/binary, Rest/binary>> = K,
                 {Key, Id} = split_row(Rest),
-                Row = #{id => Id, key => Key, value => Value},
-                case N + 1 of
-                    Limit -> {stop, {Limit, [Row | Acc], K}};
-                    N1 -> {ok, {N1, [Row | Acc], K}}
-                end
+                {N + 1, [#{id => Id, key => Key, value => Value} | Acc]}
+        end,
+        case N1 >= Limit orelse Scanned1 >= Scan of
+            true -> {stop, {Scanned1, N1, Acc1, K, stopped}};
+            false -> {ok, {Scanned1, N1, Acc1, K}}
         end
     end,
-    {Count, Rows, Last} = barrel_design_store:fold(Store, Start, Upper, Fold, {0, [], undefined}, Snap),
-    Meta = case Count of
-        Limit when Limit > 0 -> #{continuation => encode_cont(#{g => G, now => Now, after_key => Last})};
-        _ -> #{}
-    end,
-    {ok, lists:reverse(Rows), Meta}.
+    case barrel_design_store:fold(Store, Start, Upper, Fold, {0, 0, [], undefined}, Snap) of
+        {_, _, Rows, Last, stopped} ->
+            {ok, lists:reverse(Rows), #{next => #{after_key => Last}}};
+        {_, _, Rows, _Last} ->
+            {ok, lists:reverse(Rows), #{}}
+    end.
 
 %% Groups are emitted only when complete. A call that reaches its scan
-%% budget inside a group carries the partial total in its continuation.
-read_groups(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit, g := G,
+%% budget inside a group carries the partial total in its next position.
+read_groups(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
                                    scan := Scan, fn := Fn, level := Level}, Group0, Snap) ->
     PLen = byte_size(Prefix),
     Fold = fun(K, Val, {Scanned, Out, NOut, Group, _Last}) ->
+        Scanned1 = Scanned + 1,
         case binary_to_term(Val) of
             {_, Exp} when is_integer(Exp), Exp > 0, Exp =< Now ->
-                {ok, {Scanned + 1, Out, NOut, Group, K}};
+                case Scanned1 >= Scan of
+                    true -> {stop, {Scanned1, Out, NOut, Group, K, scan}};
+                    false -> {ok, {Scanned1, Out, NOut, Group, K}}
+                end;
             {Value, _} ->
                 <<_:PLen/binary, Rest/binary>> = K,
                 {Key, _Id} = split_row(Rest),
@@ -265,7 +278,6 @@ read_groups(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
                     undefined -> {Out, NOut, {GKey, step(Fn, init(Fn), Value)}};
                     {Done, Acc} -> {[{Done, Acc} | Out], NOut + 1, {GKey, step(Fn, init(Fn), Value)}}
                 end,
-                Scanned1 = Scanned + 1,
                 if
                     NOut1 >= Limit -> {stop, {Scanned1, Out1, NOut1, Group1, K, row_started}};
                     Scanned1 >= Scan -> {stop, {Scanned1, Out1, NOut1, Group1, K, scan}};
@@ -281,11 +293,9 @@ read_groups(Store, Start, Upper, #{prefix := Prefix, now := Now, limit := Limit,
         {_, Out, _, _Open, K, row_started} ->
             %% Limit groups done; the row at K began the next group, so
             %% the next call starts at K itself
-            Cont = encode_cont(#{g => G, now => Now, start => K}),
-            finish_groups(lists:reverse(Out), #{continuation => Cont});
+            finish_groups(lists:reverse(Out), #{next => #{start => K}});
         {_, Out, _, Group, K, scan} ->
-            Cont = encode_cont(#{g => G, now => Now, after_key => K, group => Group}),
-            finish_groups(lists:reverse(Out), #{continuation => Cont})
+            finish_groups(lists:reverse(Out), #{next => #{after_key => K, group => Group}})
     end.
 
 finish_groups(Groups, Meta) ->
@@ -343,20 +353,3 @@ array_end(Bin, I) ->
         0 -> I + 1;
         _ -> array_end(Bin, key_len(Bin, I))
     end.
-
-%%====================================================================
-%% Continuations
-%%====================================================================
-
-encode_cont(Map) -> term_to_binary(Map).
-
-decode_cont(undefined, _G) -> {ok, #{}};
-decode_cont(Bin, G) when is_binary(Bin) ->
-    try binary_to_term(Bin, [safe]) of
-        #{g := G} = C -> {ok, C};
-        #{g := _} -> {error, stale_cursor};
-        _ -> {error, invalid_continuation}
-    catch
-        error:badarg -> {error, invalid_continuation}
-    end;
-decode_cont(_, _G) -> {error, invalid_continuation}.

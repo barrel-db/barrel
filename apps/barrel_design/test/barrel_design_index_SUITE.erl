@@ -294,8 +294,9 @@ selector_edit_rebuilds(Config) ->
     {ok, #{generation := 2}} = barrel_design:status(Db, ?V).
 
 %% Readers page through the view while a new definition builds and
-%% takes over: every page comes from one generation, a cursor that
-%% crosses the switch is refused, and the new rows match the new design.
+%% takes over: every page of a read comes from one generation, a cursor
+%% that crosses the switch keeps its own, and the new rows match the new
+%% design.
 upgrade_with_readers_in_flight(Config) ->
     Db = ?config(db, Config),
     seed(Db, 400),
@@ -314,7 +315,7 @@ upgrade_with_readers_in_flight(Config) ->
     {ok, #{generation := 2}} = barrel_design:status(Db, ?V),
     {ok, [#{key := null, value := 320}], _} = barrel_design:query(Db, ?V, #{}).
 
-%% Each page's generation is recorded; a stale cursor restarts the scan.
+%% Each page's generation is recorded; an expired cursor restarts the scan.
 read_loop(Db, Seen, Pages) ->
     receive stop -> Seen#{pages => Pages}
     after 0 ->
