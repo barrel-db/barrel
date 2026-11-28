@@ -41,6 +41,7 @@ stop(Db) ->
 init([]) ->
     process_flag(trap_exit, true),
     ?TABLE = ets:new(?TABLE, [named_table, public, set, {read_concurrency, true}]),
+    ok = barrel_design_cursor:new_table(),
     self() ! discover,
     {ok, #{pids => #{}, seen => #{},
            interval => application:get_env(barrel_design, discover_ms, 1000)}}.
@@ -79,6 +80,8 @@ handle_info({'EXIT', Pid, Reason}, #{pids := Pids, seen := Seen} = S) ->
     case [Db || {Db, P} <- maps:to_list(Pids), P =:= Pid] of
         [Db] ->
             ets:delete(?TABLE, Db),
+            %% a process that crashed left its snapshots open
+            ok = barrel_design_cursor:release_db(Db),
             Seen1 = case Reason of
                 normal -> maps:remove(Db, Seen);
                 _ -> Seen#{Db => refused(Db, Seen)}

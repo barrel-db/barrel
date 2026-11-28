@@ -10,6 +10,7 @@ start(_Type, _Args) ->
         _ -> ok
     end,
     ok = barrel_design_stats:init(),
+    ok = barrel_design_token:init(),
     case barrel_design_sup:start_link() of
         {ok, _} = Ok ->
             ok = barrel_bql:register_source(<<"view">>, barrel_design_bql),

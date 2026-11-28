@@ -11,7 +11,7 @@
 -module(barrel_design_db).
 -behaviour(gen_server).
 
--export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2]).
+-export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, pin/5]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -24,6 +24,9 @@ install(Pid, Design, Modules) -> call(Pid, {install, Design, Modules}).
 uninstall(Pid, Name) -> call(Pid, {uninstall, Name}).
 view(Pid, Key) -> call(Pid, {view, Key}).
 list(Pid) -> call(Pid, list).
+
+%% @doc Keep a reader's snapshot as a cursor of this database instance.
+pin(Pid, Inst, Vid, Gen, Snap) -> call(Pid, {pin, Inst, Vid, Gen, Snap}).
 
 %% A process that stopped on its own (a database left without designs)
 %% answers `worker_gone': the caller may start a new one.
@@ -38,6 +41,7 @@ call(Pid, Msg) ->
 
 init({Db, Mode}) ->
     process_flag(trap_exit, true),
+    erlang:send_after(1000, self(), sweep_cursors),
     {ok, #{db => Db, mode => Mode, phase => waiting, views => #{}, designs => #{},
            store => undefined, instance => undefined, db_mon => undefined,
            backoff => 50}, {continue, open}}.
@@ -106,6 +110,11 @@ handle_call(Msg, From, #{phase := waiting} = S) ->
         {noreply, S1} -> {reply, {error, db_not_open}, S1};
         {stop, Reason, S1} -> {stop, Reason, {error, db_not_open}, S1}
     end;
+handle_call({pin, Inst, Vid, Gen, Snap}, _From, #{db := Db, instance := Inst} = S) ->
+    ok = barrel_design_cursor:evict(Db, app_env(max_cursors, 256)),
+    {reply, {ok, barrel_design_cursor:insert(Db, Inst, Vid, Gen, Snap)}, S};
+handle_call({pin, _, _, _, _}, _From, S) ->
+    {reply, {error, unavailable}, S};
 handle_call({install, Design, Modules}, _From, S) ->
     case do_install(Design, Modules, S) of
         {ok, Reply, S1} -> publish(S1), {reply, {ok, Reply}, S1};
@@ -134,6 +143,11 @@ handle_call(list, _From, #{designs := Designs} = S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
+handle_info(sweep_cursors, #{db := Db} = S) ->
+    Ttl = app_env(cursor_ttl_ms, 30000),
+    ok = barrel_design_cursor:expire(Db, Ttl),
+    erlang:send_after(max(1000, Ttl div 4), self(), sweep_cursors),
+    {noreply, S};
 handle_info(open, #{phase := waiting} = S) ->
     open(S);
 handle_info(open, S) ->
@@ -176,6 +190,7 @@ terminate(_Reason, S) ->
 unbind(#{phase := waiting} = S) -> S;
 unbind(#{db := Db, views := Views, store := Store, db_mon := Mon} = S) ->
     [stop_pid(P) || #{pid := P} <- maps:values(Views)],
+    ok = barrel_design_cursor:release_db(Db),
     _ = Mon =/= undefined andalso erlang:demonitor(Mon, [flush]),
     _ = Store =/= undefined andalso barrel_design_store:close(Store),
     ets:delete(?TABLE, Db),
@@ -328,3 +343,6 @@ publish(#{db := Db, store := Store, instance := Inst, views := Views, designs :=
     true = ets:insert(?TABLE, {Db, #{pid => self(), store => Store, instance => Inst,
                                      views => Views, designs => Designs}}),
     ok.
+
+app_env(Key, Default) ->
+    application:get_env(barrel_design, Key, Default).
