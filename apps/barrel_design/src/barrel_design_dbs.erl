@@ -1,9 +1,13 @@
 %% @doc Registry of the per-database processes.
 %%
 %% Owns the public table readers use to find a database's store and
-%% indexers. At startup it starts one process for each database that has
-%% a directory under the data_dir, so views keep following their
-%% databases after a restart without anyone querying them.
+%% indexers. Every `discover_ms' it looks at the open databases and
+%% starts a process for each one with a catalog entry, a publication
+%% record or a directory left under the root. Views therefore follow
+%% their databases after a restart, and a database receiving its first
+%% design is followed, without anyone querying them. A database seen
+%% without any of these is checked again on every poll; one whose
+%% process failed waits before the next try.
 -module(barrel_design_dbs).
 -behaviour(gen_server).
 
@@ -37,12 +41,20 @@ stop(Db) ->
 init([]) ->
     process_flag(trap_exit, true),
     ?TABLE = ets:new(?TABLE, [named_table, public, set, {read_concurrency, true}]),
-    self() ! restore,
-    {ok, #{pids => #{}}}.
+    self() ! discover,
+    {ok, #{pids => #{}, seen => #{},
+           interval => application:get_env(barrel_design, discover_ms, 1000)}}.
 
 handle_call({ensure, Db, Mode}, _From, #{pids := Pids} = S) ->
+    %% a process whose exit is not yet handled here is not handed out
     case maps:find(Db, Pids) of
-        {ok, Pid} -> {reply, {ok, Pid}, S};
+        {ok, Pid} when node(Pid) =:= node() ->
+            case is_process_alive(Pid) of
+                true -> {reply, {ok, Pid}, S};
+                false ->
+                    {ok, New} = barrel_design_db:start_link(Db, Mode),
+                    {reply, {ok, New}, S#{pids := Pids#{Db => New}}}
+            end;
         error ->
             {ok, Pid} = barrel_design_db:start_link(Db, Mode),
             {reply, {ok, Pid}, S#{pids := Pids#{Db => Pid}}}
@@ -59,32 +71,61 @@ handle_call({stop, Db}, _From, #{pids := Pids} = S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
-handle_info(restore, #{pids := Pids} = S) ->
-    Root = barrel_design_store:root(),
-    Names = case file:list_dir(Root) of
-        {ok, Ns} -> [N || N <- Ns, filelib:is_dir(filename:join(Root, N))];
-        {error, _} -> []
-    end,
-    Pids1 = lists:foldl(fun(N, Acc) ->
-        Db = barrel_design_store:db_name(N),
-        case maps:is_key(Db, Acc) of
-            true -> Acc;
-            false ->
-                {ok, Pid} = barrel_design_db:start_link(Db, restore),
-                Acc#{Db => Pid}
-        end
-    end, Pids, Names),
-    {noreply, S#{pids := Pids1}};
-handle_info({'EXIT', Pid, _Reason}, #{pids := Pids} = S) ->
-    Pids1 = maps:filter(fun(Db, P) ->
-        case P of
-            Pid -> ets:delete(?TABLE, Db), false;
-            _ -> true
-        end
-    end, Pids),
-    {noreply, S#{pids := Pids1}};
+handle_info(discover, #{interval := Interval} = S) ->
+    S1 = lists:foldl(fun discover/2, S, barrel_docdb:list_dbs()),
+    erlang:send_after(Interval, self(), discover),
+    {noreply, S1};
+handle_info({'EXIT', Pid, Reason}, #{pids := Pids, seen := Seen} = S) ->
+    case [Db || {Db, P} <- maps:to_list(Pids), P =:= Pid] of
+        [Db] ->
+            ets:delete(?TABLE, Db),
+            Seen1 = case Reason of
+                normal -> maps:remove(Db, Seen);
+                _ -> Seen#{Db => refused(Db, Seen)}
+            end,
+            {noreply, S#{pids := maps:remove(Db, Pids), seen := Seen1}};
+        [] ->
+            {noreply, S}
+    end;
 handle_info(_Info, S) ->
     {noreply, S}.
+
+discover(<<"_barrel_system">>, S) ->
+    S;
+discover(Db, #{pids := Pids, seen := Seen} = S) ->
+    Now = erlang:monotonic_time(millisecond),
+    Retry = case maps:find(Db, Seen) of
+        {ok, {refused, Inst, Until, _}} when Now < Until ->
+            %% a new instance under the name is tried at once
+            barrel_docdb:db_instance_id(Db) =/= {ok, Inst};
+        _ ->
+            true
+    end,
+    case not maps:is_key(Db, Pids) andalso Retry andalso follow(Db) of
+        true ->
+            {ok, Pid} = barrel_design_db:start_link(Db, restore),
+            S#{pids := Pids#{Db => Pid}};
+        false ->
+            S
+    end.
+
+%% A database with designs or publication records, or with a directory
+%% left under the root, which its process cleans up.
+follow(Db) ->
+    barrel_design_catalog:has_designs(Db)
+        orelse filelib:is_dir(barrel_design_store:db_dir(Db)).
+
+%% A failed process is retried after 1 s, doubling up to a minute.
+refused(Db, Seen) ->
+    Delay = case maps:find(Db, Seen) of
+        {ok, {refused, _, _, D}} -> min(D * 2, 60000);
+        _ -> 1000
+    end,
+    Inst = case barrel_docdb:db_instance_id(Db) of
+        {ok, I} -> I;
+        _ -> undefined
+    end,
+    {refused, Inst, erlang:monotonic_time(millisecond) + Delay, Delay}.
 
 %% Stop every database process and wait: each closes its store, which a
 %% restart must be able to open again.

@@ -25,9 +25,15 @@ uninstall(Pid, Name) -> call(Pid, {uninstall, Name}).
 view(Pid, Key) -> call(Pid, {view, Key}).
 list(Pid) -> call(Pid, list).
 
+%% A process that stopped on its own (a database left without designs)
+%% answers `worker_gone': the caller may start a new one.
 call(Pid, Msg) ->
     try gen_server:call(Pid, Msg, 60000)
-    catch exit:{_, {gen_server, call, _}} -> {error, not_found}
+    catch
+        exit:{Gone, {gen_server, call, _}} when Gone =:= noproc; Gone =:= normal ->
+            {error, worker_gone};
+        exit:{_, {gen_server, call, _}} ->
+            {error, not_found}
     end.
 
 init({Db, Mode}) ->
@@ -51,44 +57,55 @@ open(#{db := Db, backoff := Backoff} = S) ->
 bind(Pid, Inst, #{db := Db, mode := Mode} = S) ->
     case barrel_design_catalog:designs(Db) of
         {ok, Designs} when map_size(Designs) =:= 0, Mode =/= install ->
-            %% nothing installed (or a fresh database under this name)
-            _ = file:del_dir_r(barrel_design_store:db_dir(Db)),
-            {stop, normal, S};
-        {ok, Designs} ->
-            remove_other_instances(Db, Inst),
-            {ok, Env} = barrel_docdb:store_env(Db),
-            case barrel_design_store:open(barrel_design_store:instance_dir(Db, Inst), Env) of
-                {ok, Store} ->
-                    S1 = S#{phase := open, store := Store, instance := Inst, designs := Designs,
-                            db_mon := erlang:monitor(process, Pid), backoff := 50,
-                            mode := restore},
-                    S2 = maps:fold(fun(_Name, Design, Acc) -> start_design(Design, Acc) end,
-                                   S1, Designs),
-                    publish(S2),
-                    {noreply, S2};
-                {error, Reason} ->
-                    %% the store may still be closing after a restart
-                    logger:notice("barrel_design: ~s store not open yet: ~p", [Db, Reason]),
-                    Backoff = maps:get(backoff, S),
-                    erlang:send_after(Backoff, self(), open),
-                    {noreply, S#{backoff := min(Backoff * 2, 1000)}}
+            case barrel_design_catalog:has_statements(Db) of
+                true ->
+                    %% publication records to follow
+                    bind_store(Pid, Inst, Designs, S);
+                false ->
+                    %% nothing installed (or a fresh database under this name)
+                    ok = barrel_design_store:clean_db_dir(Db, none),
+                    {stop, normal, S}
             end;
+        {ok, Designs} ->
+            bind_store(Pid, Inst, Designs, S);
         {error, _} ->
             erlang:send_after(50, self(), open),
             {noreply, S}
     end.
 
-remove_other_instances(Db, Inst) ->
-    Dir = barrel_design_store:db_dir(Db),
-    case file:list_dir(Dir) of
-        {ok, Names} ->
-            [file:del_dir_r(filename:join(Dir, N)) || N <- Names, N =/= binary_to_list(Inst)],
-            ok;
-        {error, _} -> ok
+bind_store(Pid, Inst, Designs, #{db := Db} = S) ->
+    ok = barrel_design_store:clean_db_dir(Db, Inst),
+    ok = barrel_design_store:mark(Db, Inst),
+    {ok, Env} = barrel_docdb:store_env(Db),
+    case barrel_design_store:open(barrel_design_store:instance_dir(Db, Inst), Env) of
+        {ok, Store} ->
+            S1 = S#{phase := open, store := Store, instance := Inst, designs := Designs,
+                    db_mon := erlang:monitor(process, Pid), backoff := 50,
+                    mode := restore},
+            S2 = maps:fold(fun(_Name, Design, Acc) -> start_design(Design, Acc) end,
+                           S1, Designs),
+            publish(S2),
+            {noreply, S2};
+        {error, Reason} ->
+            %% the store may still be closing after a restart
+            logger:notice("barrel_design: ~s store not open yet: ~p", [Db, Reason]),
+            Backoff = maps:get(backoff, S),
+            erlang:send_after(Backoff, self(), open),
+            {noreply, S#{backoff := min(Backoff * 2, 1000)}}
     end.
 
-handle_call(_Msg, _From, #{phase := waiting} = S) ->
-    {reply, {error, db_not_open}, S};
+%% A call while waiting binds at once when the database is open again,
+%% so an install right after a database is recreated does not fail.
+handle_call(Msg, From, #{phase := waiting} = S) ->
+    S0 = case Msg of
+        {install, _, _} -> S#{mode := install};
+        _ -> S
+    end,
+    case open(S0) of
+        {noreply, #{phase := open} = S1} -> handle_call(Msg, From, S1);
+        {noreply, S1} -> {reply, {error, db_not_open}, S1};
+        {stop, Reason, S1} -> {stop, Reason, {error, db_not_open}, S1}
+    end;
 handle_call({install, Design, Modules}, _From, S) ->
     case do_install(Design, Modules, S) of
         {ok, Reply, S1} -> publish(S1), {reply, {ok, Reply}, S1};

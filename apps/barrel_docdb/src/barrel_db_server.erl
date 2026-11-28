@@ -479,7 +479,14 @@ init(Name, Config, CompiledChannels) ->
     DefaultDataDir = application:get_env(barrel_docdb, data_dir, "/tmp/barrel_data"),
     DataDir = maps:get(data_dir, Config, DefaultDataDir),
     DbPath = filename:join([DataDir, binary_to_list(Name)]),
+    %% No file is touched before the path is claimed: a reserved
+    %% directory never holds a database.
+    case claim_path(Name, DbPath) of
+        ok -> init(Name, Config, CompiledChannels, DbPath);
+        {error, ClaimReason} -> {stop, ClaimReason}
+    end.
 
+init(Name, Config, CompiledChannels, DbPath) ->
     %% A previous instance that crashed without terminate leaves its
     %% store handles in persistent_term: the RocksDB LOCKs stay held and
     %% the database cannot reopen. Release them when their owner is gone.
@@ -974,6 +981,11 @@ handle_info({sweep_continue, Kind, Apply}, State) ->
 handle_info({sweep_done, Kind, Result}, State) ->
     {noreply, finish_sweep(Kind, Result, State)};
 
+handle_info({'DOWN', _Ref, process, {barrel_docdb_paths, _}, _},
+            #state{name = Name, db_path = DbPath} = State) ->
+    %% the path registry restarted and lost this claim
+    ok = reclaim_path(Name, DbPath),
+    {noreply, State};
 handle_info({'DOWN', _Ref, process, Pid, Reason},
             #state{sweep_workers = Workers} = State) ->
     %% Workers wrap their work in try/catch and always report via sweep_done,
@@ -996,6 +1008,31 @@ handle_info({'EXIT', Pid, Reason}, #state{committer = Pid} = State) ->
                                                  inflight = []}};
 handle_info(_Info, State) ->
     {noreply, State}.
+
+%% The claim lasts as long as this process; the monitor tells it when
+%% the registry restarted and must be told again.
+claim_path(Name, DbPath) ->
+    case barrel_docdb_paths:claim(DbPath, {db, Name}) of
+        {ok, _Ref} ->
+            _ = erlang:monitor(process, barrel_docdb_paths),
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+reclaim_path(Name, DbPath) ->
+    try claim_path(Name, DbPath) of
+        ok -> ok;
+        {error, Reason} ->
+            %% a reservation was granted before this database claimed
+            %% again: it keeps running, and the conflict is logged
+            logger:error("barrel_docdb: ~s at ~s overlaps ~p", [Name, DbPath, Reason]),
+            ok
+    catch
+        exit:{noproc, _} ->
+            timer:sleep(10),
+            reclaim_path(Name, DbPath)
+    end.
 
 %% @doc Clean up when terminating
 terminate(Reason, #state{committer = Committer} = State) when is_pid(Committer) ->
