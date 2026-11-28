@@ -3,7 +3,7 @@
 %% storage environment so an encrypted database gets encrypted rows.
 -module(barrel_design_store).
 
--export([root/0, db_dir/1, instance_dir/2, db_name/1]).
+-export([root/0, db_dir/1, instance_dir/2, db_name/1, mark/2, clean_db_dir/2]).
 -export([open/2, close/1, write/2, get/2, get/3, multi_get/2, fold/6, snapshot/1,
          release/1, delete_range/3, bytes/1]).
 
@@ -32,6 +32,68 @@ db_name(Name) -> list_to_binary(Name).
 -spec instance_dir(binary(), binary()) -> string().
 instance_dir(Db, Instance) ->
     filename:join(db_dir(Db), binary_to_list(Instance)).
+
+-define(MARKER, "BARREL_DESIGN_INSTANCE").
+
+%% @doc Create the instance directory if needed and mark it as the store
+%% of `Db' at `Instance'. A directory from before markers existed is the
+%% current instance's (its name is the live instance id) and is marked.
+-spec mark(binary(), binary()) -> ok.
+mark(Db, Instance) ->
+    Dir = instance_dir(Db, Instance),
+    ok = filelib:ensure_path(Dir),
+    Marker = filename:join(Dir, ?MARKER),
+    case marker(Dir) of
+        {ok, Db, Instance} -> ok;
+        _ -> ok = file:write_file(Marker, json:encode(#{db => Db, instance => Instance}))
+    end.
+
+marker(Dir) ->
+    case file:read_file(filename:join(Dir, ?MARKER)) of
+        {ok, Bin} ->
+            try json:decode(Bin) of
+                #{<<"db">> := Db, <<"instance">> := Inst} -> {ok, Db, Inst};
+                _ -> invalid
+            catch _:_ -> invalid
+            end;
+        {error, _} ->
+            missing
+    end.
+
+%% @doc Remove the instance directories of `Db' other than `Keep': only
+%% those whose marker names this database and their own instance.
+%% Anything else under the database's directory stays and is logged.
+%% The database's directory goes too once it is empty.
+-spec clean_db_dir(binary(), binary() | none) -> ok.
+clean_db_dir(Db, Keep) ->
+    Dir = db_dir(Db),
+    case file:list_dir(Dir) of
+        {ok, Names} ->
+            lists:foreach(fun(N) ->
+                Path = filename:join(Dir, N),
+                Inst = list_to_binary(N),
+                case Inst of
+                    Keep -> ok;
+                    _ ->
+                        case marker(Path) of
+                            {ok, Db, Inst} -> ok = remove(Path);
+                            Other -> logger:notice("barrel_design: kept ~s (~p marker)",
+                                                   [Path, Other])
+                        end
+                end
+            end, Names),
+            _ = file:del_dir(Dir),
+            ok;
+        {error, _} ->
+            ok
+    end.
+
+remove(Path) ->
+    case file:del_dir_r(Path) of
+        ok -> ok;
+        {error, enoent} -> ok;
+        {error, _} = Error -> Error
+    end.
 
 -spec open(string(), default | term()) -> {ok, store()} | {error, term()}.
 open(Dir, Env) ->

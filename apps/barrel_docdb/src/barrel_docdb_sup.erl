@@ -134,6 +134,17 @@ init([]) ->
         modules => [barrel_db_watch]
     },
 
+    %% Database path claims and reserved paths; starts before the
+    %% databases, which claim their directory before opening it
+    Paths = #{
+        id => barrel_docdb_paths,
+        start => {barrel_docdb_paths, start_link, []},
+        restart => permanent,
+        shutdown => 5000,
+        type => worker,
+        modules => [barrel_docdb_paths]
+    },
+
     DbSup = #{
         id => barrel_db_sup,
         start => {barrel_db_sup, start_link, []},
@@ -154,6 +165,6 @@ init([]) ->
     },
 
     %% Child specs (embedded-only; no HTTP server)
-    ChildSpecs = [Metrics, Cache, Hlc, Sub, QuerySub, PathDict, QueryCursor, Parallel, DbWatch, DbSup, RepTasks],
+    ChildSpecs = [Metrics, Cache, Hlc, Sub, QuerySub, PathDict, QueryCursor, Parallel, DbWatch, Paths, DbSup, RepTasks],
 
     {ok, {SupFlags, ChildSpecs}}.

@@ -37,9 +37,20 @@
 install(Db, Design, Modules0) when is_binary(Db), is_map(Design), is_map(Modules0) ->
     case module_bytes(Modules0) of
         {ok, Modules} ->
-            case barrel_design_dbs:ensure(Db, install) of
-                {ok, Pid} -> barrel_design_db:install(Pid, Design, Modules);
-                {error, _} = Error -> Error
+            with_worker(Db, fun(Pid) -> barrel_design_db:install(Pid, Design, Modules) end, 3);
+        {error, _} = Error ->
+            Error
+    end.
+
+%% The database's process, started for an install; one that stops on its
+%% own during the call is replaced.
+with_worker(Db, Fun, Tries) ->
+    case barrel_design_dbs:ensure(Db, install) of
+        {ok, Pid} ->
+            case Fun(Pid) of
+                {error, worker_gone} when Tries > 1 -> with_worker(Db, Fun, Tries - 1);
+                {error, worker_gone} -> {error, db_not_open};
+                Other -> Other
             end;
         {error, _} = Error ->
             Error
@@ -79,7 +90,11 @@ module(Other) ->
 -spec uninstall(binary(), binary()) -> ok | {error, term()}.
 uninstall(Db, Name) ->
     case attached(Db) of
-        {ok, #{pid := Pid}} -> barrel_design_db:uninstall(Pid, Name);
+        {ok, #{pid := Pid}} ->
+            case barrel_design_db:uninstall(Pid, Name) of
+                {error, worker_gone} -> {error, not_found};
+                Other -> Other
+            end;
         {error, _} = Error -> Error
     end.
 

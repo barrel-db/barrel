@@ -92,12 +92,23 @@ do_branch(Parent, ParentPid, BranchName, Opts) ->
             end,
             BranchPath = filename:join(BaseDir,
                                        binary_to_list(BranchName)),
-            case filelib:is_file(BranchPath) of
-                true ->
-                    {error, branch_dir_exists};
-                false ->
-                    fork(Parent, ParentPid, PInfo, BranchName,
-                         BranchPath, Opts)
+            %% claimed before the destination exists, so a reserved
+            %% directory never receives a branch
+            case barrel_docdb_paths:claim(BranchPath, {branch, BranchName}) of
+                {ok, Ref} ->
+                    try
+                        case filelib:is_file(BranchPath) of
+                            true ->
+                                {error, branch_dir_exists};
+                            false ->
+                                fork(Parent, ParentPid, PInfo, BranchName,
+                                     BranchPath, Opts)
+                        end
+                    after
+                        barrel_docdb_paths:release(Ref)
+                    end;
+                {error, _} = ClaimErr ->
+                    ClaimErr
             end;
         _OtherKeyspace ->
             %% v1 invariant: linear lineage only

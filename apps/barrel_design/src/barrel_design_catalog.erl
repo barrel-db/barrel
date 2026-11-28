@@ -5,9 +5,33 @@
 
 -export([designs/1, design/2, put_design/2, delete_design/2,
          module_bytes/2, put_module/3, delete_module/2, modules/1]).
+-export([has_designs/1, has_statements/1]).
 
 -define(DESIGN, <<"barrel_design/design/">>).
 -define(MODULES, <<"barrel_design/module/">>).
+
+-define(STATEMENTS, <<"barrel_design:">>).
+
+%% @doc Whether the database has a catalog entry or a publication
+%% record: the two things that make barrel_design follow it.
+-spec has_designs(binary()) -> boolean().
+has_designs(Db) ->
+    try barrel_docdb:fold_local_docs(Db, ?DESIGN, fun(_, _, _) -> true end, false) of
+        {ok, Found} -> Found orelse has_statements(Db)
+    catch
+        _:_ -> false
+    end.
+
+%% @doc Whether any publication record exists, deleted winners included:
+%% a live signed version can sit behind a deleted one.
+-spec has_statements(binary()) -> boolean().
+has_statements(Db) ->
+    try barrel_docdb:fold_docs(Db, fun(_, _) -> {stop, true} end, false,
+                               #{id_prefix => ?STATEMENTS, include_deleted => true}) of
+        {ok, Found} -> Found
+    catch
+        _:_ -> false
+    end.
 
 -spec designs(binary()) -> {ok, #{binary() => map()}} | {error, term()}.
 designs(Db) ->

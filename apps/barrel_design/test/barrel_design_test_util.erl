@@ -19,9 +19,11 @@ start(Config, DesignEnv) ->
     {ok, _} = application:ensure_all_started(barrel_design),
     ok.
 
+%% A suite's settings end with it: the suites share one VM.
 stop() ->
     _ = application:stop(barrel_design),
     _ = application:stop(barrel_docdb),
+    _ = application:unload(barrel_design),
     ok.
 
 guest(Name) ->

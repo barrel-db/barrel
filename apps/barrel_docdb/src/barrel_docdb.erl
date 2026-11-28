@@ -94,6 +94,19 @@
     validate_db_name/1
 ]).
 
+%% Reserved paths: directories no database may use
+-export([
+    reserve_path/1,
+    release_path/1
+]).
+
+%% Internal: remembered per-db data dirs, read by barrel_docdb_paths and
+%% recorded by restore
+-export([
+    remembered_db_dirs/0,
+    remember_db_dir/2
+]).
+
 %% Timeline (branch, merge)
 -export([
     branch_db/3,
@@ -560,16 +573,20 @@ delete_db(Name, Opts) when is_binary(Name), is_map(Opts) ->
             Err
     end.
 
+%% The path stays claimed from before the server stops until the files
+%% are gone, so no reservation lands on a half-deleted directory.
 do_delete_db(Name, Opts) ->
     Result = case get_db(Name) of
         {ok, Pid} ->
             {ok, Info} = barrel_db_server:info(Pid),
             DbPath = maps:get(db_path, Info),
-            {ok, AttRef} = barrel_db_server:get_att_ref(Pid),
-            destroy_att_store(AttRef, Name, DbPath),
-            barrel_db_server:stop(Pid),
-            %% Remove data directory via stdlib (no shell, no injection).
-            del_db_dir(DbPath);
+            with_delete_claim(Name, DbPath, fun(Ref) ->
+                {ok, AttRef} = barrel_db_server:get_att_ref(Pid),
+                destroy_att_store(AttRef, Name, DbPath),
+                barrel_db_server:stop(Pid),
+                %% Remove data directory via stdlib (no shell, no injection).
+                checked_del_db_dir(Ref, DbPath)
+            end);
         {error, {db_failed, _}} ->
             %% its handles are released; locate it with its last config
             Opts1 = case barrel_db_watch:clear_failure(Name) of
@@ -579,18 +596,38 @@ do_delete_db(Name, Opts) ->
             ok = barrel_db_server:release_stale_refs(Name),
             DataDir = closed_db_data_dir(Name, Opts1),
             DbPath = filename:join(DataDir, binary_to_list(Name)),
-            maybe_destroy_closed_att_store(Name, DbPath, Opts1),
-            del_db_dir(DbPath);
+            with_delete_claim(Name, DbPath, fun(Ref) ->
+                maybe_destroy_closed_att_store(Name, DbPath, Opts1),
+                checked_del_db_dir(Ref, DbPath)
+            end);
         {error, not_found} ->
             %% Not open: resolve the on-disk location from the option,
             %% the remembered per-db data_dir, or the app env default.
             DataDir = closed_db_data_dir(Name, Opts),
             DbPath = filename:join(DataDir, binary_to_list(Name)),
-            maybe_destroy_closed_att_store(Name, DbPath, Opts),
-            del_db_dir(DbPath)
+            with_delete_claim(Name, DbPath, fun(Ref) ->
+                maybe_destroy_closed_att_store(Name, DbPath, Opts),
+                checked_del_db_dir(Ref, DbPath)
+            end)
     end,
-    forget_db_dir(Name),
-    Result.
+    case Result of
+        {error, {reserved_path, _}} -> Result;
+        _ -> forget_db_dir(Name), Result
+    end.
+
+with_delete_claim(Name, DbPath, Fun) ->
+    case barrel_docdb_paths:claim(DbPath, {delete, Name}) of
+        {ok, Ref} ->
+            try Fun(Ref) after barrel_docdb_paths:release(Ref) end;
+        {error, _} = Error ->
+            Error
+    end.
+
+checked_del_db_dir(Ref, DbPath) ->
+    case barrel_docdb_paths:check(Ref) of
+        ok -> del_db_dir(DbPath);
+        {error, _} = Error -> Error
+    end.
 
 %% Best-effort: an attachment backend without extra state to erase (the
 %% default RocksDB one) returns {error, unsupported}, and del_db_dir right
@@ -672,7 +709,8 @@ register_db_dir(Name, Opts) ->
             try put_system_doc(db_dir_key(Name),
                                #{<<"data_dir">> => DirBin}) of
                 ok ->
-                    ok;
+                    barrel_docdb_paths:remember(
+                      Name, filename:join(DataDir, binary_to_list(Name)));
                 Other ->
                     warn_db_dir(Name, Other)
             catch
@@ -685,6 +723,47 @@ warn_db_dir(Name, Reason) ->
     logger:warning("barrel_docdb: could not record data_dir for ~ts: ~p",
                    [Name, Reason]),
     ok.
+
+%% @private Record the data_dir of a database restored without opening
+%% it, as create_db/2 records it, so the directory stays claimed.
+-spec remember_db_dir(binary(), file:filename_all()) -> ok.
+remember_db_dir(Name, DataDir) ->
+    register_db_dir(Name, #{data_dir => DataDir}).
+
+%% @private Every remembered `{Name, DbPath}'.
+-spec remembered_db_dirs() -> [{binary(), string()}].
+remembered_db_dirs() ->
+    case system_db_available() of
+        true ->
+            Prefix = db_dir_key(<<>>),
+            Len = byte_size(Prefix),
+            try fold_local_docs(?SYSTEM_DB, Prefix,
+                                fun(<<_:Len/binary, Name/binary>>, #{<<"data_dir">> := Dir}, Acc) ->
+                                        [{Name, filename:join(unicode:characters_to_list(Dir),
+                                                              binary_to_list(Name))} | Acc];
+                                   (_, _, Acc) -> Acc
+                                end, []) of
+                {ok, Dirs} -> Dirs;
+                _ -> []
+            catch
+                _:_ -> []
+            end;
+        false ->
+            []
+    end.
+
+%% @doc Reserve a directory for the calling process, until it exits or
+%% calls release_path/1. No database may be created, opened, restored
+%% or branched into it, and no database's directory may contain it.
+%% Refused with `{error, {path_in_use, What}}' when a database, a
+%% remembered closed database or docdb's own data_dir overlaps it.
+-spec reserve_path(file:filename_all()) -> ok | {error, {path_in_use, term()}}.
+reserve_path(Path) ->
+    barrel_docdb_paths:reserve(Path).
+
+-spec release_path(file:filename_all()) -> ok.
+release_path(Path) ->
+    barrel_docdb_paths:unreserve(Path).
 
 %% Resolve a closed db's data_dir: explicit option, else the recorded
 %% per-db dir, else the global default.
@@ -717,6 +796,7 @@ lookup_db_dir(Name) ->
 forget_db_dir(<<"_", _/binary>>) ->
     ok;
 forget_db_dir(Name) ->
+    ok = barrel_docdb_paths:forget(Name),
     case system_db_available() of
         true ->
             try delete_local_doc(?SYSTEM_DB, db_dir_key(Name))

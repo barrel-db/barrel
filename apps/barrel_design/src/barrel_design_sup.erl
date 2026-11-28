@@ -7,8 +7,12 @@
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
+%% The reservation comes first and the rest depends on it: no store is
+%% opened without it, and losing it stops everything after it.
 init([]) ->
     Children = [
+        #{id => barrel_design_reservation,
+          start => {barrel_design_reservation, start_link, []}},
         #{id => barrel_design_modules,
           start => {barrel_design_modules, start_link, []}},
         #{id => barrel_design_slots,
@@ -16,4 +20,4 @@ init([]) ->
         #{id => barrel_design_dbs,
           start => {barrel_design_dbs, start_link, []}, shutdown => 30000}
     ],
-    {ok, {#{strategy => one_for_one, intensity => 10, period => 60}, Children}}.
+    {ok, {#{strategy => rest_for_one, intensity => 10, period => 60}, Children}}.

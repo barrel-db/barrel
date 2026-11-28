@@ -138,13 +138,33 @@ restore(Dir0, Name, Opts) when is_binary(Name) ->
                                    application:get_env(barrel_docdb, data_dir,
                                                        "/tmp/barrel_data"))),
         DbPath = filename:join(DataDir, binary_to_list(Name)),
-        ok ?= place(Dir, Manifest, DbPath, Name),
-        case maps:get(open, Opts, true) of
-            false -> {ok, DbPath};
-            true -> barrel_docdb:create_db(Name, open_opts(maps:remove(open, Opts),
-                                                           Manifest, DataDir))
+        {ok, Ref} ?= barrel_docdb_paths:claim(DbPath, {restore, Name}),
+        try restore_claimed(Dir, Manifest, DbPath, DataDir, Name, Opts, Ref)
+        after barrel_docdb_paths:release(Ref)
         end
     end.
+
+restore_claimed(Dir, Manifest, DbPath, DataDir, Name, Opts, Ref) ->
+    case place(Dir, Manifest, DbPath, Name, Ref) of
+        ok ->
+            case maps:get(open, Opts, true) of
+                false ->
+                    %% closed, but remembered: its directory stays claimed
+                    ok = remember(Name, Opts, DataDir),
+                    {ok, DbPath};
+                true ->
+                    barrel_docdb:create_db(Name, open_opts(maps:remove(open, Opts),
+                                                           Manifest, DataDir))
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+remember(Name, #{data_dir := _}, DataDir) ->
+    barrel_docdb:remember_db_dir(Name, DataDir);
+remember(_Name, _Opts, _DataDir) ->
+    %% the default data_dir: covered as a whole
+    ok.
 
 %% @doc Read and check the manifest of a backup directory.
 -spec read_manifest(file:filename_all()) -> {ok, map()} | {error, term()}.
@@ -203,9 +223,20 @@ free_name(Name, Opts) ->
 %% Copy the files into the database directory; a new name keeps the
 %% source keyspace through the sidecar, and the marker makes the first
 %% writable open mint a new source id.
-place(Dir, #{<<"files">> := Files, <<"keyspace">> := Ks}, DbPath, Name) ->
+place(Dir, #{<<"files">> := Files, <<"keyspace">> := Ks}, DbPath, Name, Ref) ->
     Tmp = DbPath ++ ".restoring-" ++ rand_suffix(),
+    case barrel_docdb_paths:claim(Tmp, {restore, Name}) of
+        {ok, TmpRef} ->
+            try place(Dir, Files, Ks, Tmp, DbPath, Name, Ref)
+            after barrel_docdb_paths:release(TmpRef)
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+place(Dir, Files, Ks, Tmp, DbPath, Name, Ref) ->
     try
+        ok = barrel_docdb_paths:check(Ref),
         lists:foreach(
           fun(#{<<"path">> := P}) ->
                   Dst = filename:join(Tmp, binary_to_list(P)),
@@ -220,6 +251,7 @@ place(Dir, #{<<"files">> := Files, <<"keyspace">> := Ks}, DbPath, Name) ->
         end,
         ok = file:write_file(filename:join(Tmp, ?RESTORE_MARKER), <<>>),
         ok = filelib:ensure_dir(DbPath),
+        ok = barrel_docdb_paths:check(Ref),
         ok = file:rename(Tmp, DbPath)
     catch
         error:{badmatch, {error, _} = Failed} ->
