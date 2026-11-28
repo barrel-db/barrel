@@ -119,3 +119,56 @@ selector_test() ->
     ?assertNot(barrel_design_manifest:selected(ById, #{<<"id">> => <<"inv-1">>, <<"status">> => <<"paid">>})),
     {ok, All} = barrel_design_manifest:selector(<<"SELECT * FROM db">>),
     ?assert(barrel_design_manifest:selected(All, #{<<"id">> => <<"z">>})).
+
+%% Normalizing a normalized design gives it back, so a design stored by
+%% an earlier release can be normalized again on load. Random manifests
+%% from a fixed seed: a failure replays.
+idempotent_test() ->
+    _ = rand:seed(exsss, {7, 11, 13}),
+    lists:foreach(fun(_) ->
+        M = random_design(),
+        {ok, N} = barrel_design_manifest:normalize(M),
+        ?assertEqual({ok, N}, barrel_design_manifest:normalize(N))
+    end, lists:seq(1, 300)),
+    [begin {ok, N} = barrel_design_manifest:normalize(D),
+           ?assertEqual({ok, N}, barrel_design_manifest:normalize(N)) end
+     || D <- [receivables(), native()]].
+
+random_design() ->
+    Views = maps:from_list([{iolist_to_binary(["v", integer_to_list(I)]), random_view()}
+                            || I <- lists:seq(1, rand:uniform(3))]),
+    D = #{name => <<"d">>, version => rand:uniform(1000), views => Views},
+    pick([D, D#{title => <<"T">>}]).
+
+random_view() ->
+    Native = rand:uniform(2) =:= 1,
+    Parts = rand:uniform(3),
+    Key = [maps:merge(#{type => pick([text, i64, bool, any]), category => I =:= 1 andalso Parts > 1},
+                      case Native of true -> #{path => [<<"k">>, I]}; false -> #{} end)
+           || I <- lists:seq(1, Parts)],
+    Base = #{select => <<"SELECT * FROM db WHERE type = 'x'">>,
+             key => case Parts of 1 -> hd(Key); _ -> Key end,
+             build => pick([eager, on_first_read, <<"eager">>]),
+             limits => maps:from_list([{fuel, 1000 + rand:uniform(1000)} || rand:uniform(2) =:= 1])},
+    case Native of
+        true ->
+            Base#{value => pick([#{sum => [<<"n">>]}, #{path => [<<"v">>], type => any}]),
+                  reduce => pick([none, '_count'])};
+        false ->
+            Base#{map => #{module => ?DIGEST, fields => [{[<<"a">>], text}]},
+                  value => #{type => pick([i64, any])}, reduce => pick([none, '_count'])}
+    end.
+
+pick(L) -> lists:nth(rand:uniform(length(L)), L).
+
+build_outside_signature_test() ->
+    {ok, #{views := #{<<"open_by_customer">> := Eager}}} = barrel_design_manifest:normalize(receivables()),
+    #{views := Vs} = R = receivables(),
+    Lazy0 = maps:get(<<"open_by_customer">>, Vs),
+    {ok, #{views := #{<<"open_by_customer">> := Lazy}}} = barrel_design_manifest:normalize(
+        R#{views := Vs#{<<"open_by_customer">> := Lazy0#{build => on_first_read}}}),
+    ?assertMatch(#{build := eager}, Eager),
+    ?assertMatch(#{build := on_first_read}, Lazy),
+    ?assertEqual(barrel_design_manifest:signature(Eager), barrel_design_manifest:signature(Lazy)),
+    ?assertMatch({error, {invalid_build, _, later}}, barrel_design_manifest:normalize(
+        R#{views := Vs#{<<"open_by_customer">> := Lazy0#{build => later}}})).
