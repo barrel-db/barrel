@@ -13,7 +13,10 @@
 %%
 %% A guest call cut by its `timeout_ms' says nothing about the document
 %% (fuel bounds its work): the batch is not applied and is retried after
-%% a growing pause, and status reports the view `stalled' meanwhile.
+%% a growing pause, and status reports the view `stalled' meanwhile. A
+%% stall holds only its own generation: while the current one waits for
+%% its retry, a building one keeps advancing, so a corrected definition
+%% can catch up and take over.
 %%
 %% Freshness waits only observe progress; a refresh captures the
 %% database's last write once and wakes the indexer. Both answer with
@@ -91,7 +94,7 @@ init(#{db := Db, store := Store, design := D, view := V, instance := Inst,
     process_flag(trap_exit, true),
     Vid = barrel_design_index:view_id(D, V),
     S = #{db => Db, store => Store, design => D, view => V, vid => Vid,
-          instance => Inst, waiters => [], timer => undefined, idle => 0, stalled => undefined,
+          instance => Inst, waiters => [], timer => undefined, idle => 0, stalled => #{},
           batch => maps:get(batch, Args, app_env(batch_size, ?BATCH)),
           poll => app_env(poll_ms, 25), idle_poll => app_env(idle_poll_ms, 250),
           runtime => #{}},
@@ -213,9 +216,9 @@ start_building(Def, Sig, Ver, S) ->
     S#{state := State#{building := cursor(Next, Def, Sig, Ver), next_gen := Next + 1}}.
 
 drop_building(#{state := #{building := undefined}} = S) -> S;
-drop_building(#{state := #{building := #{gen := G}} = State} = S) ->
+drop_building(#{state := #{building := #{gen := G} = B} = State} = S) ->
     ok = delete_generation(G, S),
-    forget_runtime(G, S#{state := State#{building := undefined}}).
+    forget_runtime(G, unstall(B, S#{state := State#{building := undefined}})).
 
 building_gen(#{state := #{building := #{gen := G}}}) -> G.
 
@@ -224,75 +227,110 @@ delete_generation(G, #{store := Store, vid := Vid}) ->
                   barrel_design_index:generation_ranges(Vid, G)).
 
 %% A checkpoint older than the database's tombstone purge window may
-%% have missed deletes that are no longer in the feed: rebuild.
-purge_check(#{db := Db, state := #{current := #{checkpoint := <<Wall:64, _:32>>} = Cur}} = S)
-        when Wall > 0 ->
+%% have missed deletes that are no longer in the feed: rebuild. It runs
+%% after define/4, so the generation built is always the installed
+%% definition: the building one when there is one, else the current one.
+%% A fresh building generation already replaces a stale current one; a
+%% stale building one starts again from scratch.
+purge_check(#{db := Db, state := #{current := Cur, building := Building}} = S) ->
     Window = case barrel_docdb:db_info(Db) of
         {ok, #{config := #{tombstone_purge_after := P}}} when is_integer(P), P > 0 -> P * 1000;
         _ -> infinity
     end,
-    case Window =/= infinity andalso erlang:system_time(millisecond) - Wall > Window of
-        true ->
-            #{def := Def, signature := Sig, version := Ver} = Cur,
+    Stale = fun(#{checkpoint := <<Wall:64, _:32>>}) ->
+        Window =/= infinity andalso Wall > 0
+            andalso erlang:system_time(millisecond) - Wall > Window
+    end,
+    Rebuild = case Building of
+        undefined -> Stale(Cur) andalso Cur;
+        _ -> Stale(Building) andalso Building
+    end,
+    case Rebuild of
+        false ->
+            S;
+        #{def := Def, signature := Sig, version := Ver} ->
             logger:notice("barrel_design: ~s/~s/~s checkpoint is older than the purge "
                           "window; rebuilding", [Db, maps:get(design, S), maps:get(view, S)]),
-            start_building(Def, Sig, Ver, S);
-        false -> S
-    end;
-purge_check(S) ->
-    S.
+            start_building(Def, Sig, Ver, S)
+    end.
 
 %%====================================================================
 %% Indexing
 %%====================================================================
 
-step(#{state := State} = S) ->
-    #{current := Cur, building := Building} = State,
-    case advance(Cur, S) of
+%% One pass: the current generation, then the building one. A
+%% generation held by a stall is skipped until its retry is due, so the
+%% other still advances.
+step(#{state := #{current := Cur, building := Building}} = S) ->
+    case step_cursor(Cur, S) of
         {stop, Reason} -> {stop, Reason, S};
         {busy, S1} -> {noreply, answer(schedule(10, S1))};
-        {stalled, Id, S1} -> {noreply, answer(stall(Cur, Id, S1))};
-        {ok, Cur1, FullC, S1} ->
-            S2 = put_cursor(current, Cur1, unstall(Cur, S1)),
-            case Building of
-                undefined -> {noreply, answer(after_step(FullC, S2))};
-                _ ->
-                    case advance(Building, S2) of
-                        {stop, Reason} -> {stop, Reason, S2};
-                        {busy, S3} -> {noreply, answer(schedule(10, S3))};
-                        {stalled, Id, S3} -> {noreply, answer(stall(Building, Id, S3))};
-                        {ok, #{complete := true} = Done, FullB, S3} ->
-                            S4 = switch(Done, unstall(Building, S3)),
-                            {noreply, answer(after_step(FullC orelse FullB, S4))};
-                        {ok, B1, FullB, S3} ->
-                            {noreply, answer(after_step(FullC orelse FullB,
-                                                        put_cursor(building, B1,
-                                                                   unstall(Building, S3))))}
+        {CurOut, S1} when Building =:= undefined ->
+            {noreply, answer(next_tick([CurOut], S1))};
+        {CurOut, S1} ->
+            case step_cursor(Building, S1) of
+                {stop, Reason} -> {stop, Reason, S1};
+                {busy, S2} -> {noreply, answer(schedule(10, S2))};
+                {{done, Done, FullB}, S2} ->
+                    {noreply, answer(next_tick([CurOut, {advanced, FullB}], switch(Done, S2)))};
+                {BOut, S2} ->
+                    {noreply, answer(next_tick([CurOut, BOut], S2))}
+            end
+    end.
+
+%% Advance one generation by a batch, unless its stall is not due yet.
+step_cursor(#{gen := G} = Cursor, #{stalled := Stalled} = S) ->
+    Now = now_ms(),
+    case Stalled of
+        #{G := #{retry_at := At}} when At > Now ->
+            {held, S};
+        _ ->
+            case advance(Cursor, S) of
+                {stop, Reason} -> {stop, Reason};
+                {busy, S1} -> {busy, S1};
+                {stalled, Id, S1} -> {held, stall(Cursor, Id, S1)};
+                {ok, Cursor1, Full, S1} ->
+                    Role = role_of(G, S1),
+                    S2 = put_cursor(Role, Cursor1, unstall(Cursor, S1)),
+                    case {Role, Cursor1} of
+                        {building, #{complete := true}} -> {{done, Cursor1, Full}, S2};
+                        _ -> {{advanced, Full}, S2}
                     end
             end
     end.
 
+%% At once after a full page; at the normal cadence while a generation
+%% is free; else when the first held one is due.
+next_tick(Outs, #{stalled := Stalled} = S) ->
+    case {lists:member({advanced, true}, Outs), lists:member({advanced, false}, Outs)} of
+        {true, _} -> after_step(true, S);
+        {false, true} -> after_step(false, S);
+        {false, false} ->
+            Due = lists:min([At || #{retry_at := At} <- maps:values(Stalled)] ++ [now_ms() + 1000]),
+            schedule(max(1, Due - now_ms()), S)
+    end.
+
 %% A batch held by a timed-out call is retried after a pause that
-%% doubles with each attempt on the same document.
-stall(#{gen := G}, Id, #{db := Db, design := D, view := V} = S) ->
-    Attempts = case maps:get(stalled, S) of
-        #{generation := G, id := Id, attempts := N} -> N + 1;
+%% doubles with each attempt on the same document, per generation.
+stall(#{gen := G}, Id, #{db := Db, design := D, view := V, stalled := Stalled} = S) ->
+    Attempts = case Stalled of
+        #{G := #{id := Id, attempts := N}} -> N + 1;
         _ -> 1
     end,
     Attempts =:= 1 andalso
         logger:warning("barrel_design: ~s/~s/~s: the map of ~s ran past its timeout_ms; "
                        "holding the batch and retrying", [Db, D, V, Id]),
     Delay = min(?STALL_MAX_MS, ?STALL_FIRST_MS bsl min(Attempts - 1, 6)),
-    schedule(Delay, S#{stalled := #{generation => G, id => Id, attempts => Attempts}}).
+    S#{stalled := Stalled#{G => #{id => Id, attempts => Attempts, retry_at => now_ms() + Delay}}}.
 
-unstall(#{gen := G}, #{stalled := #{generation := G}} = S) -> S#{stalled := undefined};
-unstall(_Cursor, S) -> S.
+unstall(#{gen := G}, #{stalled := Stalled} = S) -> S#{stalled := maps:remove(G, Stalled)}.
 
 put_cursor(Role, Cursor, #{state := State} = S) ->
     S#{state := State#{Role := Cursor}}.
 
 %% The building generation caught up: make it current, drop the old rows.
-switch(Done, #{state := #{current := #{gen := Old}} = State} = S) ->
+switch(Done, #{state := #{current := #{gen := Old} = OldCur} = State} = S0) ->
+    S = unstall(OldCur, unstall(Done, S0)),
     S1 = S#{state := State#{current := Done, building := undefined}},
     ok = persist([], S1),
     ok = delete_generation(Old, S1),
@@ -521,13 +559,27 @@ status_of(#{state := #{current := Cur, building := B}, instance := Inst} = S) ->
              version => maps:get(version, Cur),
              errors => Errors,
              waiters => length(maps:get(waiters, S))},
-    Base1 = case maps:get(stalled, S) of
-        undefined -> Base;
-        Stalled -> Base#{stalled => Stalled}
+    Stalls = maps:get(stalled, S),
+    Shown = fun(G) ->
+        case Stalls of
+            #{G := #{id := Id, attempts := N}} -> #{generation => G, id => Id, attempts => N};
+            _ -> undefined
+        end
+    end,
+    BG = case B of #{gen := G0} -> G0; undefined -> undefined end,
+    Base1 = case {Shown(maps:get(gen, Cur)), Shown(BG)} of
+        {undefined, undefined} -> Base;
+        {undefined, BStall} -> Base#{stalled => BStall};
+        {CStall, _} -> Base#{stalled => CStall}
     end,
     case B of
         undefined -> Base1;
-        #{gen := BG, checkpoint := BC} -> Base1#{rebuilding => #{generation => BG, last_seq => BC}}
+        #{checkpoint := BC} ->
+            Rebuild = #{generation => BG, last_seq => BC},
+            Base1#{rebuilding => case Shown(BG) of
+                                     undefined -> Rebuild;
+                                     BS -> Rebuild#{stalled => maps:with([id, attempts], BS)}
+                                 end}
     end.
 
 error_count(#{gen := G}, #{store := Store, vid := Vid}) ->
