@@ -8,7 +8,7 @@
 -export([t_json_install_and_read/1, t_cbor_and_wat_installs/1, t_manage_views/1,
          t_rights/1, t_errors/1, t_body_cap/1, t_signed_body_cap/1, t_publish/1,
          t_catalog_write_refused/1, t_bql_deadline_resumes/1, t_view_route_timeout/1,
-         t_bql_timeout_shapes/1]).
+         t_bql_timeout_shapes/1, t_view_timeout_bodies/1, t_refresh_timeout_bodies/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -20,7 +20,8 @@
 all() ->
     [t_json_install_and_read, t_cbor_and_wat_installs, t_manage_views, t_rights, t_errors,
      t_body_cap, t_signed_body_cap, t_publish, t_catalog_write_refused,
-     t_bql_deadline_resumes, t_view_route_timeout, t_bql_timeout_shapes].
+     t_bql_deadline_resumes, t_view_route_timeout, t_bql_timeout_shapes, t_view_timeout_bodies,
+     t_refresh_timeout_bodies].
 
 init_per_suite(Config) ->
     case code:which(barrel_design) of
@@ -351,3 +352,50 @@ t_bql_timeout_shapes(Config) ->
                            <<"deadline_ms">> => 1}),
     [E] = [L || #{<<"error">> := <<"deadline">>} = L <- Sorted],
     ?assertNot(maps:is_key(<<"continuation">>, E)).
+
+%% The 503 bodies of a view read whose freshness wait expired, one per
+%% shape barrel_design answers: a known checkpoint, a view still
+%% building, and an indexer that did not answer.
+t_view_timeout_bodies(Config) ->
+    {200, _} = install(Config, native(<<"q">>, #{}), #{}),
+    ok = caught_up(Config, "q"),
+    Cp = #{instance_id => <<"0123456789abcdef">>, last_seq => <<1:96>>},
+    Bodies = timeout_bodies(query, Config, fun() -> view(Config, "q", "") end,
+                            [#{reached => Cp}, #{reached => building}, #{}]),
+    ?assertEqual([#{<<"error">> => <<"timeout">>,
+                    <<"reached">> => #{<<"instance_id">> => <<"0123456789abcdef">>,
+                                       <<"last_seq">> => <<"AAAAAAAAAAAAAAAB">>}},
+                  #{<<"error">> => <<"timeout">>, <<"reached">> => <<"building">>},
+                  #{<<"error">> => <<"timeout">>}], Bodies).
+
+%% The same three bodies for a refresh, whose Erlang answers keep their
+%% own shape.
+t_refresh_timeout_bodies(Config) ->
+    {200, _} = install(Config, native(<<"r">>, #{}), #{}),
+    ok = caught_up(Config, "r"),
+    Cp = #{instance_id => <<"0123456789abcdef">>, last_seq => <<1:96>>},
+    Refresh = fun() ->
+        req(post, url(Config, ?config(db, Config), "/_design/r/_view/v/_refresh"), [], <<>>)
+    end,
+    Bodies = timeout_bodies(refresh, Config, Refresh, [Cp, building, unknown]),
+    ?assertEqual([#{<<"error">> => <<"timeout">>,
+                    <<"reached">> => #{<<"instance_id">> => <<"0123456789abcdef">>,
+                                       <<"last_seq">> => <<"AAAAAAAAAAAAAAAB">>}},
+                  #{<<"error">> => <<"timeout">>, <<"reached">> => <<"building">>},
+                  #{<<"error">> => <<"timeout">>}], Bodies).
+
+%% Each answer barrel_design gives for a timeout, through the route.
+timeout_bodies(Fun, _Config, Call, Answers) ->
+    ok = meck:new(barrel_design, [passthrough, no_link]),
+    try
+        [begin
+             ok = case Fun of
+                 query -> meck:expect(barrel_design, query, fun(_, _, _) -> {error, {timeout, A}} end);
+                 refresh -> meck:expect(barrel_design, refresh, fun(_, _, _) -> {error, {timeout, A}} end)
+             end,
+             {503, Body} = Call(),
+             Body
+         end || A <- Answers]
+    after
+        meck:unload(barrel_design)
+    end.

@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- Design routes under `/db/:db/_design`: install, publish, read and manage barrel_design designs and query their views, when barrel_design is in the release (a new `design_server` build profile); 501 otherwise. Installing Wasm is reserved to global principals by default, management needs `admin` and authentication, and install bodies are capped before they are read.
+- Design routes under `/db/:db/_design`: install, publish, read and manage barrel_design designs and query their views, when barrel_design is in the release (a new `design_server` build profile); 501 otherwise. Installing Wasm is reserved to global principals by default, management needs `admin` and authentication, and install bodies are capped before they are read. A view read whose `wait_for` runs out, and a refresh that times out, answer 503 `timeout` with the checkpoint reached, `building`, or no `reached` when the view's worker did not answer; a worker too busy to answer no longer turns into a 400.
 
 ### Changed
 - Requires barrel 1.16 and barrel_docdb 3.4.

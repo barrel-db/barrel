@@ -6,7 +6,7 @@
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([concurrent_refreshes_share_work/1, accepted_target_is_fixed/1,
          timeout_leaves_others_running/1, current_refresh_runs_no_map/1,
-         wait_for_observes_only/1]).
+         wait_for_observes_only/1, timeout_shapes/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -18,7 +18,8 @@
 
 all() ->
     [concurrent_refreshes_share_work, accepted_target_is_fixed,
-     timeout_leaves_others_running, current_refresh_runs_no_map, wait_for_observes_only].
+     timeout_leaves_others_running, current_refresh_runs_no_map, wait_for_observes_only,
+     timeout_shapes].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config, #{poll_ms => 600000, idle_poll_ms => 600000,
@@ -142,3 +143,38 @@ wait_for_observes_only(Config) ->
     {ok, _} = barrel_design:refresh(Db, ?V, #{timeout_ms => 5000}),
     {ok, [#{key := [<<"Ada">>], value := 16}], _} =
         barrel_design:query(Db, ?V, #{freshness => {wait_for, Target}, group_level => 1}).
+
+%% What a freshness wait and a refresh answer when their deadline
+%% passes: the checkpoint the view reached, `building' for a view whose
+%% first build has not completed, and nothing known when the indexer did
+%% not answer at all.
+timeout_shapes(Config) ->
+    Db = ?config(db, Config),
+    put_invoices(Db, 10, 10),
+    {ok, Target} = barrel_docdb:db_observed_version(Db),
+    {ok, #{checkpoint := Cp}} = barrel_design:status(Db, ?V),
+    Wait = #{freshness => {wait_for, Target}, timeout_ms => 100},
+    ?assertEqual({error, {timeout, #{reached => Cp}}}, barrel_design:query(Db, ?V, Wait)),
+    {ok, #{views := #{?V := #{pid := P}}}} = barrel_design_dbs:lookup(Db),
+    ok = sys:suspend(P),
+    try
+        ?assertEqual({error, {timeout, #{}}}, barrel_design:query(Db, ?V, Wait)),
+        ?assertEqual({error, {timeout, unknown}}, barrel_design:refresh(Db, ?V, #{timeout_ms => 100}))
+    after
+        ok = sys:resume(P)
+    end,
+    %% a guest that never returns holds the first build of another design
+    Loop = guest("loop.wasm"),
+    L = crypto:hash(sha256, Loop),
+    Stuck = barrel_design_test_util:design(<<"stuck">>, 1, #{<<"open">> => #{
+        select => <<"SELECT * FROM db WHERE type = 'invoice'">>, map => #{module => L, fields => []},
+        key => #{type => text}, value => #{type => i64},
+        limits => #{fuel => 10000000, timeout_ms => 1}}}),
+    {ok, _} = barrel_design:install(Db, Stuck, #{L => Loop}),
+    try
+        S = {<<"stuck">>, <<"open">>},
+        ?assertEqual({error, {timeout, #{reached => building}}}, barrel_design:query(Db, S, Wait)),
+        ?assertEqual({error, {timeout, building}}, barrel_design:refresh(Db, S, #{timeout_ms => 100}))
+    after
+        ok = barrel_design:uninstall(Db, <<"stuck">>)
+    end.
