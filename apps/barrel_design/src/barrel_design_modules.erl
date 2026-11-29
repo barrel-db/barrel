@@ -5,8 +5,10 @@
 %% one. This process holds the claim: users acquire a digest and release
 %% it, and the module is unloaded when its last user has released it or
 %% exited. Users release only after their in-flight guest calls have
-%% finished, so unloading never races a call. A cache restart drops every
-%% module; `reload/1' loads the digest again from the bytes kept here.
+%% finished, so unloading never races a call. A user is monitored while
+%% it holds a claim on any digest, and no longer once its last claim is
+%% released. A cache restart drops every module; `reload/1' loads the
+%% digest again from the bytes kept here.
 -module(barrel_design_modules).
 -behaviour(gen_server).
 
@@ -38,9 +40,10 @@ release(Digest) ->
 reload(Digest) ->
     gen_server:call(?MODULE, {reload, Digest}, 30000).
 
-%% @doc Resident digests with their user counts, and the number of
-%% engine loads this holder has made since it started.
--spec info() -> #{resident := #{binary() => non_neg_integer()}, loads := non_neg_integer()}.
+%% @doc Resident digests with their user counts, the number of engine
+%% loads this holder has made since it started, and the users monitored.
+-spec info() -> #{resident := #{binary() => non_neg_integer()}, loads := non_neg_integer(),
+                  monitors := non_neg_integer()}.
 info() ->
     gen_server:call(?MODULE, info).
 
@@ -65,8 +68,13 @@ handle_call({acquire, Digest, Bytes, Pid}, _From,
                     {reply, Error, State}
             end
     end;
-handle_call({release, Digest, Pid}, _From, State) ->
-    {reply, ok, drop(Digest, Pid, 1, State)};
+handle_call({release, Digest, Pid}, _From, #{entries := Entries} = State) ->
+    case Entries of
+        #{Digest := #entry{users = #{Pid := _}}} ->
+            {reply, ok, unwatch(Pid, 1, drop(Digest, Pid, 1, State))};
+        _ ->
+            {reply, ok, State}
+    end;
 handle_call({reload, Digest}, _From, #{entries := Entries} = State) ->
     case maps:find(Digest, Entries) of
         {ok, #entry{handle = Old, bytes = Bytes} = E} ->
@@ -82,9 +90,9 @@ handle_call({reload, Digest}, _From, #{entries := Entries} = State) ->
         error ->
             {reply, {error, not_acquired}, State}
     end;
-handle_call(info, _From, #{entries := Entries, loads := Loads} = State) ->
+handle_call(info, _From, #{entries := Entries, loads := Loads, monitors := Mons} = State) ->
     Resident = maps:map(fun(_, #entry{users = U}) -> lists:sum(maps:values(U)) end, Entries),
-    {reply, #{resident => Resident, loads => Loads}, State}.
+    {reply, #{resident => Resident, loads => Loads, monitors => map_size(Mons)}, State}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -129,10 +137,22 @@ drop(Digest, Pid, N, #{entries := Entries} = State) ->
             State
     end.
 
+%% One monitor per user, counting its claims over every digest.
 watch(Pid, #{monitors := Mons} = State) ->
-    case maps:is_key(Pid, Mons) of
-        true -> State;
-        false -> State#{monitors := Mons#{Pid => erlang:monitor(process, Pid)}}
+    case maps:find(Pid, Mons) of
+        {ok, {Mon, N}} -> State#{monitors := Mons#{Pid => {Mon, N + 1}}};
+        error -> State#{monitors := Mons#{Pid => {erlang:monitor(process, Pid), 1}}}
+    end.
+
+%% The user's last claim is gone: it is no longer watched.
+unwatch(Pid, N, #{monitors := Mons} = State) ->
+    case maps:find(Pid, Mons) of
+        {ok, {Mon, Claims}} when Claims > N -> State#{monitors := Mons#{Pid => {Mon, Claims - N}}};
+        {ok, {Mon, _}} ->
+            erlang:demonitor(Mon, [flush]),
+            State#{monitors := maps:remove(Pid, Mons)};
+        error ->
+            State
     end.
 
 bump(Pid, U) -> maps:update_with(Pid, fun(N) -> N + 1 end, 1, U).
