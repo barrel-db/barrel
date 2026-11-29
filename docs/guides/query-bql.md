@@ -176,10 +176,21 @@ ok = barrel_bql:register_source(<<"rows">>, my_rows_source),
   source validates them.
 - The source may use the WHERE conditions to read less, and BQL
   applies them again to every row it returns.
-- An `ORDER BY` on the order the source already produces streams;
-  any other order buffers at most `max_rows` rows (100,000 by default)
-  before sorting. Without `ORDER BY`, `LIMIT` or `OFFSET`, a query
-  returns one chunk per call with a continuation.
+- A query streams when it has no `ORDER BY`, or orders by what the
+  source already produces, and has no `LIMIT`, `OFFSET` or `UNNEST`.
+  It returns one chunk per call with a continuation. Any other query is
+  materialized: BQL buffers at most `max_rows` rows (100,000 by
+  default), then sorts or cuts them, and returns no continuation.
+- One deadline covers a call: `deadline`, `timeout_ms`, or the source's
+  own default. A streaming query cut by it answers `{error, {timeout,
+  #{rows, continuation}}}` (a fold: `{timeout, Acc, Meta}`) when it
+  reached a resumable position, and no continuation when it made no
+  progress. A materialized one answers `{error, {timeout, M}}` without
+  one. A continuation passed to a materialized query answers
+  `{error, {unsupported, continuation}}`.
+- A fold callback returns `{stop, Acc}` when it used the row it was
+  given and `{stop_before, Acc}` when it did not; a fold of a source
+  that can replay its pages resumes at the first row it did not use.
 - `SUBSCRIBE` is not supported on a registered source.
 
 ## Live queries
