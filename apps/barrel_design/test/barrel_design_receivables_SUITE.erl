@@ -1,4 +1,4 @@
-%% The receivables design from the implementation prompt, end to end:
+%% The receivables design, end to end:
 %% install over existing invoices, drill into a category, total it, pay
 %% an invoice, wait for the payment, import one, refresh, and read the
 %% same rows through BQL. Run with the Zig guest and the equivalent
