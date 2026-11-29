@@ -106,15 +106,13 @@ The [architecture note](../architecture/wasm-views.md) explains each part in dep
 
 ## Add it to your application
 
-barrel_design runs in your Erlang release next to barrel_docdb and needs Erlang/OTP 29 (its Wasm runtime requires it). It is not on Hex yet: take it and barrel_docdb from the same commit of the Barrel repository.
+barrel_design runs in your Erlang release next to barrel_docdb and needs Erlang/OTP 29 (its Wasm runtime requires it).
 
 ```erlang
 %% rebar.config
 {deps, [
-    {barrel_docdb, {git_subdir, "https://github.com/barrel-db/barrel.git",
-                    {branch, "main"}, "apps/barrel_docdb"}},
-    {barrel_design, {git_subdir, "https://github.com/barrel-db/barrel.git",
-                     {branch, "main"}, "apps/barrel_design"}}
+    {barrel_docdb, "~> 3.4"},
+    {barrel_design, "~> 0.1"}
 ]}.
 ```
 
@@ -125,11 +123,12 @@ Start it with your application, and give it its own directory:
 {applications, [kernel, stdlib, barrel_docdb, barrel_design]},
 
 %% config/sys.config
-[{barrel_docdb, [{data_dir, "data/docdb"}]},
+[{barrel_docdb, [{data_dir, "data/docdb"},
+                 {reserved_paths, ["data/design"]}]},
  {barrel_design, [{data_dir, "data/design"}]}].
 ```
 
-barrel_design's directory must not be inside barrel_docdb's. It reserves the directory when it starts, so no database, restore or branch can use it, and it refuses to start, deleting nothing, if a database already does. Inside the Barrel repository, build it with `rebar3 as design compile`.
+barrel_design's directory must not be inside barrel_docdb's. It reserves the directory when it starts, so no database, restore or branch can use it, and it refuses to start, deleting nothing, if a database already does. Listing it in `reserved_paths` also keeps databases out of it before barrel_design starts. Inside the Barrel repository, build it with `rebar3 as design compile`.
 
 ## Register a view
 
@@ -535,7 +534,7 @@ The statement format, with a test vector, is in the [architecture note](../archi
 
 ## Over HTTP
 
-Build the server with barrel_design (`rebar3 as design_server release -n barrel_server`) and `/db/:db/_design` installs, publishes and reads designs and their views. Installing Wasm needs a global principal, management needs `admin`, and barrel_design's own records are never writable from outside. See the [REST guide](rest-server.md#designs-and-views).
+Build the server with barrel_design (`rebar3 as design_server release -n barrel_server`, on OTP 29) and `/db/:db/_design` installs, publishes and reads designs and their views. The official Barrel image and tarballs are built without barrel_design: their design routes answer 501. Installing Wasm needs a global principal, management needs `admin`, and barrel_design's own records are never writable from outside. See the [REST guide](rest-server.md#designs-and-views).
 
 ## Check a view
 
@@ -546,6 +545,29 @@ Build the server with barrel_design (`rebar3 as design_server release -n barrel_
 
 `status` is `dormant`, `building` or `complete`. `errors` counts documents whose map failed, `rebuilding` appears while a new generation builds, and `stalled => #{id, attempts, generation}` while a batch is held after a timeout (in `rebuilding` too, for the generation being built).
 
+## Settings
+
+All are optional, under `{barrel_design, [...]}` in sys.config.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `data_dir` | `"data/barrel_design"` | Where view stores live, one directory per database. Not inside barrel_docdb's `data_dir` |
+| `node_jobs` | half the schedulers | Guest jobs running at once on the node |
+| `db_jobs` | 2 | Guest jobs running at once for one database |
+| `page_limit` | erlang_wasm's own | Node-wide budget of Wasm memory pages for guests |
+| `batch_size` | 64 | Changes an indexer maps per batch |
+| `cursor_ttl_ms` | 30000 | How long an unused paged read keeps its snapshot |
+| `max_cursors` | 256 | Paged reads kept per database, oldest released first |
+| `max_preview_docs` | 1000 | Documents one preview takes |
+| `discover_ms` | 1000 | How often open databases are checked for designs |
+| `detach_ms` | 30000 | How long a database with nothing to follow keeps its design process |
+| `statement_poll_ms` | 1000 | How often publication statements are checked |
+| `reconcile_ms` | 5000 | Retry interval for a publication waiting for its modules |
+| `view_restart_ms` | 1000 | Pause before restarting a crashed indexer |
+| `view_call_timeout_ms` | 30000 | How long an upgrade waits for an indexer before replacing it |
+| `poll_ms`, `idle_poll_ms` | 25, 250 | How often an indexer looks for new changes while catching up, and once idle |
+| `publisher`, `published` | none | Signing key and trust list, see [Publish a design to other nodes](#publish-a-design-to-other-nodes) |
+
 ## Notes
 
 - Designs are stored as local documents of the database: they are part of its backups and are never replicated. Install them on each node that serves the views, or publish them.
@@ -555,4 +577,3 @@ Build the server with barrel_design (`rebar3 as design_server release -n barrel_
 - An expired document leaves rows and totals as soon as it expires, before any TTL sweep.
 - A database deleted and recreated under the same name, restored or branched starts from an empty index.
 - A view exposes data from every document it indexes. `query/3` and `refresh/3` take an `authorize` fun of the database name; a server must allow the caller to read the whole database.
-- Designs installed by an earlier build of barrel_design keep working: reinstalling the same manifest answers `unchanged`.
