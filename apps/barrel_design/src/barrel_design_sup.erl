@@ -8,8 +8,11 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 %% The reservation comes first and the rest depends on it: no store is
-%% opened without it, and losing it stops everything after it.
+%% opened without it, and losing it stops everything after it. The table
+%% of bound guest jobs belongs to this process, so a restarted slot
+%% manager finds the jobs its predecessor bound.
 init([]) ->
+    ok = barrel_design_slots:new_jobs_table(),
     Children = [
         #{id => barrel_design_reservation,
           start => {barrel_design_reservation, start_link, []}},

@@ -101,7 +101,7 @@ init(#{db := Db, store := Store, design := D, view := V, instance := Inst,
           instance => Inst, waiters => [], timer => undefined, idle => 0, stalled => #{},
           batch => maps:get(batch, Args, app_env(batch_size, ?BATCH)),
           poll => app_env(poll_ms, 25), idle_poll => app_env(idle_poll_ms, 250),
-          runtime => #{}, retire => []},
+          runtime => #{}, retire => [], activation => maps:get(activation, Args, none)},
     {ok, S, {continue, {load, Def, Sig, Ver}}}.
 
 %% A view that has never started stays dormant: no ticks, no feed
@@ -438,9 +438,16 @@ map_changes(Changes, Olds, #{gen := G, def := Def} = Cursor, S) ->
         busy -> {busy, S1};
         {ok, Mapped} ->
             _ = G,
-            case [Id || #{id := Id} <- ToMap, maps:get(Id, Mapped) =:= {error, timeout}] of
-                [Id | _] -> {stalled, Id, S1};
-                [] -> {ok, maps:merge(maps:merge(Unchanged, Skips), Mapped), S1}
+            case lists:member({error, revoked}, maps:values(Mapped)) of
+                true ->
+                    %% the design was deactivated: nothing of this batch
+                    %% is written, and the indexer's stop follows
+                    {busy, S1};
+                false ->
+                    case [Id || #{id := Id} <- ToMap, maps:get(Id, Mapped) =:= {error, timeout}] of
+                        [Id | _] -> {stalled, Id, S1};
+                        [] -> {ok, maps:merge(maps:merge(Unchanged, Skips), Mapped), S1}
+                    end
             end
     end.
 
@@ -449,9 +456,10 @@ run_maps([], _Def, _Rt, _S) ->
 run_maps(Changes, #{map := native} = Def, _Rt, _S) ->
     {ok, maps:from_list([{Id, barrel_design_native:map(Def, Doc)}
                          || #{id := Id, doc := Doc} <- Changes])};
-run_maps(Changes, _Def, #{handle := H, spec := Spec, digest := Digest}, #{db := Db}) ->
-    case barrel_design_slots:acquire(Db) of
+run_maps(Changes, _Def, #{handle := H, spec := Spec, digest := Digest}, #{db := Db} = S) ->
+    case barrel_design_slots:try_acquire(Db, slot_tag(S)) of
         busy -> busy;
+        {error, revoked} -> busy;
         {ok, Slot} ->
             Docs = [Doc || #{doc := Doc} <- Changes],
             try
@@ -461,6 +469,10 @@ run_maps(Changes, _Def, #{handle := H, spec := Spec, digest := Digest}, #{db := 
                 barrel_design_slots:release(Slot)
             end
     end.
+
+%% Slots of this view's jobs carry its design's activation.
+slot_tag(#{activation := none}) -> none;
+slot_tag(#{design := D, activation := A}) -> {D, A}.
 
 %% A restarted engine lost the module: load it again from our bytes.
 guest_run(H, Spec, Docs, Digest, Slot) ->

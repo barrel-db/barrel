@@ -537,17 +537,56 @@ revocation_stops_reads(Config) ->
                                              [Db, View, #{group_level => exact, limit => 1}]),
         true
     end),
-    {ok, _, #{continuation := C}} = on(R1, barrel_design, query, [Db, View, #{group_level => exact,
-                                                                              limit => 1}]),
+    {ok, _, #{continuation := C0}} = on(R1, barrel_design, query, [Db, View, #{group_level => exact,
+                                                                               limit => 1}]),
     Trust = ?config(trust, Config),
+    %% the peers cannot send to this node: their messages go to a
+    %% collector on R1, read over rpc
+    C = on(R1, barrel_design_test_util, start_collector, []),
+    Got = fun(Match) ->
+        ok = until(fun() ->
+            lists:any(Match, on(R1, barrel_design_test_util, collected, [C]))
+        end),
+        hd([M || M <- on(R1, barrel_design_test_util, collected, [C]), Match(M)])
+    end,
+    Read = [Db, View, #{group_level => exact, timeout_ms => 20000}],
+    %% one read with its reducer job bound, held before the job starts
+    ok = on(R1, barrel_design_test_util, hold, [C, #{bind => 1}]),
+    Bound = on(R1, barrel_design_test_util, spawn_reader, [C, barrel_design, query, Read]),
+    {held, bind, Bound, Job} = Got(fun({held, bind, P, _}) -> P =:= Bound; (_) -> false end),
+    %% another one waiting while every slot of the node is taken
+    #{node_max := Max, node := Used} = on(R1, barrel_design_slots, info, []),
+    Holders = on(R1, barrel_design_test_util, hold_slots, [<<"holder">>, Max - Used]),
+    Waiting = on(R1, barrel_design_test_util, spawn_reader, [C, barrel_design, query, Read]),
+    ok = until(fun() -> on(R1, barrel_design_test_util, waiting_for_slot, [Waiting]) end),
     ok = barrel_design_peer:set_env(R1, published, #{trust => []}),
+    Answer = fun(Reader) ->
+        {read, Reader, R0} = Got(fun({read, P, _}) -> P =:= Reader; (_) -> false end),
+        R0
+    end,
     try
         ok = wait_state(R1, Db, <<"d">>, refused_by_policy),
+        ?assertNot(on(R1, erlang, is_process_alive, [Job])),
         Calls = on(R1, barrel_design_test_util, guest_calls, []),
         {error, stale_cursor} = on(R1, barrel_design, query, [Db, View, #{group_level => exact,
                                                                           limit => 1,
-                                                                          continuation => C}]),
+                                                                          continuation => C0}]),
+        ?assertEqual({error, {unknown_view, <<"d">>, <<"by_customer">>}}, Answer(Waiting)),
+        _ = on(R1, erlang, send, [Bound, go]),
+        ?assertEqual({error, {unknown_view, <<"d">>, <<"by_customer">>}}, Answer(Bound)),
         ?assertEqual(Calls, on(R1, barrel_design_test_util, guest_calls, []))
     after
+        _ = on(R1, barrel_design_test_util, release_slots, [Holders]),
+        _ = on(R1, barrel_design_test_util, unhold, []),
         barrel_design_peer:set_env(R1, published, #{trust => Trust})
-    end.
+    end,
+    %% a later trusted publication activates and reads
+    {ok, _} = on(P1, barrel_design, install, [Db, Design#{version => 3},
+                                              #{R => {wat, ?config(rwat, Config)}},
+                                              #{publish => true}]),
+    ok = pull(R1, P1, Db),
+    ok = wait_state(R1, Db, <<"d">>, active),
+    ok = until(fun() ->
+        {ok, [_ | _], _} = on(R1, barrel_design, query, [Db, View, #{group_level => exact}]),
+        true
+    end).

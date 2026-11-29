@@ -11,7 +11,7 @@
 -module(barrel_design_db).
 -behaviour(gen_server).
 
--export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, pin/6, validate/3,
+-export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, validate/3,
          reconcile/1]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
@@ -33,8 +33,6 @@ validate(Pid, Design, Modules) -> call(Pid, {validate, Design, Modules}).
 %% state of each name and statement.
 reconcile(Pid) -> call(Pid, reconcile).
 
-%% @doc Keep a reader's snapshot as a cursor of this database instance.
-pin(Pid, Inst, Vid, Gen, Snap, Modules) -> call(Pid, {pin, Inst, Vid, Gen, Snap, Modules}).
 
 %% A process that stopped on its own (a database left without designs)
 %% answers `worker_gone': the caller may start a new one.
@@ -47,10 +45,14 @@ call(Pid, Msg) ->
             {error, not_found}
     end.
 
+%% The slot manager hands this process the database only once every
+%% guest job of a previous owner's activations is gone.
 init({Db, Mode}) ->
     process_flag(trap_exit, true),
+    ok = barrel_design_slots:adopt(Db),
     erlang:send_after(1000, self(), sweep_cursors),
     {ok, #{db => Db, mode => Mode, phase => waiting, views => #{}, designs => #{},
+           activations => #{},
            store => undefined, instance => undefined, db_mon => undefined,
            backoff => 50, report => #{}, doc_seq => first, att_seq => first,
            reconciled_at => 0, restarts => #{}, open_timer => undefined,
@@ -152,10 +154,22 @@ handle_call(Msg, From, #{phase := waiting} = S) ->
         {noreply, S1} -> {reply, {error, db_not_open}, S1};
         {stop, Reason, S1} -> {stop, Reason, {error, db_not_open}, S1}
     end;
-handle_call({pin, Inst, Vid, Gen, Snap, Mods}, _From, #{db := Db, instance := Inst} = S) ->
-    ok = barrel_design_cursor:evict(Db, app_env(max_cursors, 256)),
-    {reply, {ok, barrel_design_cursor:insert(Db, Inst, Vid, Gen, Snap, Mods)}, S};
-handle_call({pin, _, _, _, _, _}, _From, S) ->
+%% A snapshot is kept only for a read started under the design's current
+%% activation: a late pin after a withdrawal (and a reinstall of the same
+%% name) is refused.
+handle_call({pin, Inst, Vid, Gen, Snap, Mods, Act}, _From,
+            #{db := Db, instance := Inst, designs := Designs, activations := Acts} = S) ->
+    Current = [N || {N, #{views := Vs}} <- maps:to_list(Designs), V <- maps:keys(Vs),
+                    barrel_design_index:view_id(N, V) =:= Vid, maps:get(N, Acts, none) =:= Act],
+    case Current of
+        [_ | _] ->
+            ok = barrel_design_cursor:evict(Db, app_env(max_cursors, 256)),
+            {reply, {ok, barrel_design_cursor:insert(Db, Inst, Vid, Gen, Snap, Mods, Act, self())},
+             S};
+        [] ->
+            {reply, {error, revoked}, S}
+    end;
+handle_call({pin, _, _, _, _, _, _}, _From, S) ->
     {reply, {error, unavailable}, S};
 handle_call({install, Design, Modules}, _From, S) ->
     case local_allowed(Design, S) of
@@ -172,9 +186,11 @@ handle_call({uninstall, Name}, _From, #{db := Db, designs := Designs} = S) ->
         {true, _} ->
             {reply, {error, {published_design, Name}}, S};
         {false, {Design, Rest}} ->
-            %% the record first: a crash after it is finished at bind
+            %% the record first: a crash after it is finished at bind;
+            %% then no guest of the design runs any more
             ok = barrel_design_catalog:delete_design(Db, Name),
-            S1 = stop_design(Design, S#{designs := Rest}),
+            S0 = end_activation(Name, S),
+            S1 = stop_design(Design, S0#{designs := Rest}),
             ok = gc_modules(S1),
             publish(S1),
             {reply, ok, S1};
@@ -280,13 +296,46 @@ terminate(_Reason, S) ->
 unbind(#{phase := waiting} = S) -> S;
 unbind(#{db := Db, views := Views, store := Store, db_mon := Mon} = S) ->
     [stop_pid(P) || #{pid := P} <- maps:values(Views)],
+    %% the store closes only once every guest job of this instance's
+    %% activations is gone
+    ok = drain_db(Db),
     ok = barrel_design_cursor:release_db(Db),
     _ = Mon =/= undefined andalso erlang:demonitor(Mon, [flush]),
     _ = Store =/= undefined andalso barrel_design_store:close(Store),
     ets:delete(?TABLE, Db),
     schedule_open(50, S#{phase := waiting, views := #{}, store := undefined,
                          instance := undefined, db_mon := undefined, restarts := #{},
-                         waiting_since := now_ms()}).
+                         waiting_since := now_ms(), activations := #{}}).
+
+%% Ask the slot manager to end this database's activations and wait for
+%% their jobs, with no deadline. If it is down, its jobs die with it
+%% (they are linked): wait for each one listed in the jobs table.
+drain_db(Db) ->
+    case whereis(barrel_design_slots) of
+        undefined ->
+            await_jobs(Db);
+        Manager ->
+            Req = gen_server:send_request(Manager, {deactivate, Db, all}),
+            case gen_server:receive_response(Req, infinity) of
+                {reply, ok} -> ok;
+                {error, _} -> await_jobs(Db)
+            end
+    end.
+
+await_jobs(Db) ->
+    Jobs = try ets:select(barrel_design_slots:jobs_table(), [{{'$1', Db, '_'}, [], ['$1']}])
+           catch error:badarg -> []
+           end,
+    Mons = [erlang:monitor(process, J) || J <- Jobs],
+    [receive {'DOWN', M, process, _, _} -> ok end || M <- Mons],
+    ok.
+
+%% No guest of the name runs once this returns; its cursors go.
+end_activation(Name, #{db := Db, views := Views, activations := Acts} = S) ->
+    ok = barrel_design_slots:deactivate(Db, Name),
+    Vids = [Vid || {{N, _}, #{vid := Vid}} <- maps:to_list(Views), N =:= Name],
+    ok = barrel_design_cursor:release_views(Db, Vids),
+    S#{activations := maps:remove(Name, Acts)}.
 
 %% Returns once the process is gone, killed if it does not stop in 5 s.
 stop_pid(Pid) ->
@@ -468,15 +517,14 @@ activate(Name, #{design := Design, statement := #{version := V, manifest := D}} 
     end.
 
 %% No guest code of a deactivated design runs once its record is
-%% written: its views stop, its reduce jobs are killed, its cursors go.
-deactivate(Name, Record, #{db := Db, designs := Designs, views := Views} = S) ->
+%% written: its activation ends (bound jobs killed and gone, nothing new
+%% admitted), its cursors go, its views stop.
+deactivate(Name, Record, #{db := Db, designs := Designs} = S) ->
     ok = barrel_design_catalog:put_record(Db, Name, Record),
-    ok = barrel_design_slots:kill(Db, Name),
-    Vids = [Vid || {{N, _}, #{vid := Vid}} <- maps:to_list(Views), N =:= Name],
-    ok = barrel_design_cursor:release_views(Db, Vids),
+    S0 = end_activation(Name, S),
     S1 = case maps:take(Name, Designs) of
-        {Design, Rest} -> stop_design(Design, S#{designs := Rest});
-        error -> S
+        {Design, Rest} -> stop_design(Design, S0#{designs := Rest});
+        error -> S0
     end,
     ok = gc_modules(S1),
     S1.
@@ -650,13 +698,17 @@ gc_modules(#{db := Db, designs := Designs, views := Views, store := Store}) ->
     [ok = barrel_design_catalog:delete_module(Db, D) || D <- Stored, not lists:member(D, Used)],
     ok.
 
-start_design(#{name := Name, version := Ver, views := Vs}, S) ->
-    maps:fold(fun(V, Def, Acc) -> start_view(Name, V, Def, Ver, Acc) end, S, Vs).
+%% A name that starts running gets its activation (the same one across
+%% upgrades), which tags every guest job of its views and reads.
+start_design(#{name := Name, version := Ver, views := Vs}, #{db := Db, activations := Acts} = S) ->
+    {ok, A} = barrel_design_slots:activate(Db, Name),
+    S1 = S#{activations := Acts#{Name => A}},
+    maps:fold(fun(V, Def, Acc) -> start_view(Name, V, Def, Ver, Acc) end, S1, Vs).
 
 %% A view with a live indexer keeps it: there is one writer per view. A
 %% pending restart of the view is dropped either way.
 start_view(Name, V, Def, Ver, #{db := Db, store := Store, instance := Inst, views := Views,
-                               restarts := Restarts} = S0) ->
+                               restarts := Restarts, activations := Acts} = S0) ->
     Key = {Name, V},
     S = S0#{restarts := maps:remove(Key, Restarts)},
     case maps:find(Key, Views) of
@@ -668,7 +720,8 @@ start_view(Name, V, Def, Ver, #{db := Db, store := Store, instance := Inst, view
         _ ->
             {ok, Pid} = barrel_design_view:start_link(
                 #{db => Db, store => Store, design => Name, view => V, instance => Inst,
-                  def => Def, signature => barrel_design_manifest:signature(Def), version => Ver}),
+                  def => Def, signature => barrel_design_manifest:signature(Def), version => Ver,
+                  activation => maps:get(Name, Acts, none)}),
             S#{views := Views#{Key => #{pid => Pid, vid => barrel_design_index:view_id(Name, V)}}}
     end.
 
@@ -716,9 +769,10 @@ drop_view(Name, V, #{views := Views, store := Store, restarts := Restarts} = S) 
     S1#{restarts := maps:remove(Key, Restarts)}.
 
 %% Readers find the store and the indexers here without a call.
-publish(#{db := Db, store := Store, instance := Inst, views := Views, designs := Designs}) ->
+publish(#{db := Db, store := Store, instance := Inst, views := Views, designs := Designs,
+          activations := Acts}) ->
     true = ets:insert(?TABLE, {Db, #{pid => self(), store => Store, instance => Inst,
-                                     views => Views, designs => Designs}}),
+                                     views => Views, designs => Designs, activations => Acts}}),
     ok.
 
 app_env(Key, Default) ->
