@@ -309,13 +309,24 @@ streamed_upload(<<"PUT">>, Path) ->
 streamed_upload(_Method, _Path) ->
     false.
 
-%% Same limits as the handlers' own body reads.
+%% Same limits as the handlers' own body reads: a route with a cap of
+%% its own (a design install) is read only up to it.
 read_body(Req) ->
+    Cap = barrel_server_design:body_cap(livery_req:method(Req), livery_req:path(Req)),
     case livery_req:body(Req) of
         empty -> {ok, <<>>};
+        {buffered, Io} when is_integer(Cap) ->
+            case iolist_size(Io) > Cap of
+                true -> {error, {limit, max_size}};
+                false -> {ok, iolist_to_binary(Io)}
+            end;
         {buffered, Io} -> {ok, iolist_to_binary(Io)};
         {stream, Reader} ->
-            case livery_body:read_all(Reader) of
+            Read = case Cap of
+                default -> livery_body:read_all(Reader);
+                _ -> livery_body:read_all(Reader, 5000, Cap)
+            end,
+            case Read of
                 {ok, Bin, _R2} -> {ok, Bin};
                 {error, Reason, _R2} -> {error, Reason}
             end
@@ -481,7 +492,21 @@ db_right(<<"_bulk_docs">>, <<"POST">>) -> write;
 db_right(<<"vector">>, <<"POST">>) -> write;
 db_right(<<"_sync/", SyncTail/binary>>, Method) ->
     sync_right(SyncTail, Method);
+db_right(<<"_design">>, <<"GET">>) -> read;
+db_right(<<"_design/", DesignTail/binary>>, Method) ->
+    design_right(binary:split(DesignTail, <<"/">>, [global]), Method);
 db_right(_Tail, _Method) -> forbidden.
+
+%% Reading designs and views needs read; installing, uninstalling and
+%% rebuilding need admin.
+design_right([_Name], <<"GET">>) -> read;
+design_right([_Name], <<"PUT">>) -> admin;
+design_right([_Name], <<"DELETE">>) -> admin;
+design_right([_Name, <<"_view">>, _View], <<"GET">>) -> read;
+design_right([_Name, <<"_view">>, _View, <<"_refresh">>], <<"POST">>) -> read;
+design_right([_Name, <<"_view">>, _View, <<"_status">>], <<"GET">>) -> read;
+design_right([_Name, <<"_view">>, _View, <<"_rebuild">>], <<"POST">>) -> admin;
+design_right(_Tail, _Method) -> forbidden.
 
 doc_right(DocTail, <<"GET">>) when DocTail =/= <<>> -> read;
 doc_right(DocTail, <<"PUT">>) ->

@@ -152,7 +152,7 @@ get_doc(Req) ->
                 json_resp(Req, 200, #{
                     doc => Doc,
                     version => Token,
-                    vv => vv_to_wire(accepts_cbor(Req), VVBin),
+                    vv => vv_to_wire(barrel_server_codec:accepts_cbor(Req), VVBin),
                     deleted => Deleted
                 });
             {error, Reason} ->
@@ -164,7 +164,7 @@ put_version(Req) ->
     with_sync_db(Req, fun(DbBin) ->
         DocId = binding(<<"id">>, Req),
         with_json(Req, fun(Body) ->
-            case put_version_fields(request_cbor(Req), Body) of
+            case put_version_fields(barrel_server_codec:request_cbor(Req), Body) of
                 {ok, Doc0, Token, VVBin, Deleted} ->
                     Doc = Doc0#{<<"id">> => DocId},
                     case barrel_docdb:put_version(DbBin, Doc, Token,
@@ -186,7 +186,7 @@ put_version(Req) ->
 get_state(Req) ->
     with_sync_db(Req, fun(DbBin) ->
         DocId = binding(<<"id">>, Req),
-        Cbor = accepts_cbor(Req),
+        Cbor = barrel_server_codec:accepts_cbor(Req),
         case barrel_docdb:get_doc_state(DbBin, DocId) of
             {ok, #{state := State, digest := Digest, bodies := Bodies} = R} ->
                 json_resp(Req, 200, #{id => DocId,
@@ -205,7 +205,7 @@ put_state(Req) ->
         with_json(Req, fun
             (#{<<"state">> := StateWire, <<"bodies">> := Bodies} = B)
                     when is_binary(StateWire), is_map(Bodies) ->
-                State = vv_from_wire(request_cbor(Req), StateWire),
+                State = vv_from_wire(barrel_server_codec:request_cbor(Req), StateWire),
                 Vectors = case maps:get(<<"vectors">>, B, #{}) of
                     V when is_map(V) -> V;
                     _ -> #{}
@@ -263,22 +263,37 @@ get_local(Req) ->
 put_local(Req) ->
     with_sync_db(Req, fun(DbBin) ->
         DocId = binding(<<"id">>, Req),
-        with_json(Req, fun(Body) ->
-            case barrel_docdb:put_local_doc(DbBin, DocId, Body) of
-                ok -> json_resp(Req, 200, #{ok => true});
-                {error, Reason} -> error_resp(Req, Reason)
-            end
-        end)
+        local_guard(Req, DbBin, DocId, fun() -> put_local(Req, DbBin, DocId) end)
+    end).
+
+%% barrel_design's catalog is never written from outside, whatever the
+%% route is mounted behind.
+local_guard(Req, DbBin, DocId, Fun) ->
+    case barrel_server_design_guard:check(barrel_server_design_guard:principal(Req), DbBin,
+                                          {local, DocId}, write) of
+        ok -> Fun();
+        {error, 403, Reason} -> barrel_server_design_guard:deny(Reason)
+    end.
+
+put_local(Req, DbBin, DocId) ->
+    with_json(Req, fun(Body) ->
+        case barrel_docdb:put_local_doc(DbBin, DocId, Body) of
+            ok -> json_resp(Req, 200, #{ok => true});
+            {error, Reason} -> error_resp(Req, Reason)
+        end
     end).
 
 delete_local(Req) ->
     with_sync_db(Req, fun(DbBin) ->
         DocId = binding(<<"id">>, Req),
-        case barrel_docdb:delete_local_doc(DbBin, DocId) of
-            ok -> json_resp(Req, 200, #{ok => true});
-            {error, Reason} -> error_resp(Req, Reason)
-        end
+        local_guard(Req, DbBin, DocId, fun() -> delete_local(Req, DbBin, DocId) end)
     end).
+
+delete_local(Req, DbBin, DocId) ->
+    case barrel_docdb:delete_local_doc(DbBin, DocId) of
+        ok -> json_resp(Req, 200, #{ok => true});
+        {error, Reason} -> error_resp(Req, Reason)
+    end.
 
 %%====================================================================
 %% Attachment sync
@@ -790,7 +805,7 @@ read_json(Req) ->
     case read_raw(Req) of
         {ok, Bin} ->
             case content_hash_ok(Req, Bin) of
-                ok -> decode_body(content_type(Req), Bin);
+                ok -> barrel_server_codec:decode_body(barrel_server_codec:content_type(Req), Bin);
                 {error, _} = Err -> Err
             end;
         {error, _} = Err ->
@@ -824,40 +839,14 @@ content_hash_ok(Req, Bin) ->
             end
     end.
 
-%% A replication client from barrel_docdb 1.8 sends CBOR when a document
-%% holds a binary JSON cannot carry; anything else is JSON.
-decode_body(_ContentType, <<>>) -> {ok, #{}};
-decode_body(<<"application/cbor", _/binary>>, Bin) ->
-    try barrel_docdb_codec_cbor:decode_cbor(Bin) of
-        #{} = Body -> {ok, Body};
-        _ -> {error, bad_cbor}
-    catch _:_ -> {error, bad_cbor}
-    end;
-decode_body(_ContentType, Bin) ->
-    try {ok, json:decode(Bin)}
-    catch _:_ -> {error, bad_json}
-    end.
-
-content_type(Req) ->
-    case signed_header(<<"content-type">>, Req) of
-        undefined -> <<>>;
-        CT -> string:lowercase(CT)
-    end.
-
 %% A request header as authenticated (the signed value on a signed request).
 signed_header(Name, Req) ->
     barrel_server_auth:header(Name, Req).
 
-request_cbor(Req) ->
-    case content_type(Req) of
-        <<"application/cbor", _/binary>> -> true;
-        _ -> false
-    end.
-
 %% CBOR to a client that accepts it, JSON otherwise; a body JSON cannot
 %% carry (a binary that is not UTF-8) to a JSON-only client is a 406.
 json_resp(Req, Status, Term) ->
-    case encode_resp(accepts_cbor(Req), Term) of
+    case barrel_server_codec:encode_resp(barrel_server_codec:accepts_cbor(Req), Term) of
         {ContentType, Body} ->
             resp(Status, ContentType, Body);
         not_acceptable ->
@@ -869,19 +858,6 @@ resp(Status, ContentType, Body) ->
     Headers = [{<<"content-type">>, ContentType},
                {?HLC_HEADER, hlc_to_wire(barrel_hlc:get_hlc())}],
     livery_resp:new(Status, Headers, {full, Body}).
-
-encode_resp(true, Term) ->
-    {<<"application/cbor">>, barrel_docdb_codec_cbor:encode_wire(Term)};
-encode_resp(false, Term) ->
-    try json:encode(Term) of
-        Json -> {<<"application/json">>, Json}
-    catch
-        error:_ -> not_acceptable
-    end.
-
-accepts_cbor(Req) ->
-    Accept = string:lowercase(livery_req:header(<<"accept">>, Req, <<>>)),
-    binary:match(Accept, <<"application/cbor">>) =/= nomatch.
 
 error_resp(Req, {error, Reason}) -> error_resp(Req, Reason);
 error_resp(Req, not_found) ->

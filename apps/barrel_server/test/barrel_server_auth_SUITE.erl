@@ -21,7 +21,10 @@
     t_capability_wrong_space/1,
     t_capability_dead_tokens/1,
     t_capability_fail_closed/1,
-    t_capability_att_sync_routes/1
+    t_capability_att_sync_routes/1,
+    t_design_catalog_reserved/1,
+    t_statement_ids_need_admin/1,
+    t_namespaces_distinct/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -36,7 +39,8 @@ all() ->
      t_transport_env_auth, t_conflict_409, t_capability_read_scope,
      t_capability_write_scope, t_capability_wrong_space,
      t_capability_dead_tokens, t_capability_fail_closed,
-     t_capability_att_sync_routes].
+     t_capability_att_sync_routes, t_design_catalog_reserved,
+     t_statement_ids_need_admin, t_namespaces_distinct].
 
 init_per_suite(Config) ->
     application:load(barrel_server),
@@ -292,3 +296,58 @@ t_transport_env_auth(Config) ->
         application:unset_env(barrel_docdb, sync_auth),
         _ = barrel_docdb:delete_db(Local)
     end.
+
+%%====================================================================
+%% Protected design state (barrel_server_design_guard)
+%%====================================================================
+
+%% barrel_design's catalog is written by nobody from outside: a global
+%% bearer is refused on put and delete, whatever the switch says.
+t_design_catalog_reserved(Config) ->
+    B = ?config(base, Config),
+    {201, _} = req(put, B ++ "/db/guarddb", bearer(?TOKEN), <<>>),
+    Local = B ++ "/db/guarddb/_sync/local/barrel_design%2Fdesign%2Fx",
+    application:set_env(barrel_server, designs, #{allow_unauthenticated_management => true}),
+    try
+        {403, P} = jreq(put, Local, bearer(?TOKEN), #{<<"design">> => none}),
+        ?assertMatch(#{<<"error">> := <<"reserved_for_design_service">>}, json:decode(P)),
+        {403, D} = req(delete, Local, bearer(?TOKEN), <<>>),
+        ?assertMatch(#{<<"error">> := <<"reserved_for_design_service">>}, json:decode(D)),
+        %% reading stays as it was
+        {404, _} = req(get, Local, bearer(?TOKEN), <<>>)
+    after
+        application:unset_env(barrel_server, designs)
+    end.
+
+%% Statement ids need admin from a capability: through /doc, its
+%% attachments, every _sync route and _bulk_docs. Global may.
+t_statement_ids_need_admin(Config) ->
+    B = ?config(base, Config),
+    {Sp, WToken, _} = space_with_grants(),
+    {ok, AToken, _} = barrel_caps:grant(Sp, #{rights => [admin]}),
+    Db = B ++ "/db/" ++ binary_to_list(Sp),
+    Id = "barrel_design:d:1:publish:00",
+    {403, _} = jreq(put, Db ++ "/doc/" ++ Id, bearer(WToken), #{}),
+    {403, _} = req(put, Db ++ "/doc/" ++ Id ++ "/att/sha256-00", bearer(WToken), <<"x">>),
+    {403, _} = jreq(put, Db ++ "/_sync/doc/" ++ Id, bearer(WToken), #{}),
+    {403, _} = jreq(put, Db ++ "/_sync/state/" ++ Id, bearer(WToken), #{}),
+    {403, _} = jreq(put, Db ++ "/_sync/repair/" ++ Id, bearer(WToken), #{}),
+    {403, _} = req(put, Db ++ "/_sync/att/" ++ Id ++ "/sha256-00", bearer(WToken), <<"x">>),
+    {403, _} = jreq(post, Db ++ "/_bulk_docs", bearer(WToken),
+                    #{<<"docs">> => [#{<<"id">> => <<"ok1">>},
+                                     #{<<"id">> => list_to_binary(Id)}]}),
+    {404, _} = req(get, Db ++ "/doc/ok1", bearer(WToken), <<>>),
+    {201, _} = jreq(put, Db ++ "/doc/" ++ Id, bearer(AToken), #{}),
+    {201, _} = jreq(put, Db ++ "/doc/" ++ Id ++ "2", bearer(?TOKEN), #{}),
+    {201, _} = jreq(post, Db ++ "/_bulk_docs", bearer(?TOKEN),
+                    #{<<"docs">> => [#{<<"id">> => <<"barrel_design:d:2:publish:00">>}]}),
+    ok.
+
+%% The same id bytes in the other namespace are ordinary records.
+t_namespaces_distinct(Config) ->
+    B = ?config(base, Config),
+    {Sp, WToken, _} = space_with_grants(),
+    Db = B ++ "/db/" ++ binary_to_list(Sp),
+    {201, _} = jreq(put, Db ++ "/doc/barrel_design%2Fx", bearer(WToken), #{}),
+    {200, _} = jreq(put, Db ++ "/_sync/local/barrel_design:x", bearer(WToken), #{<<"a">> => 1}),
+    ok.

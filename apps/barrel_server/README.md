@@ -196,6 +196,27 @@ queries (each local member is checked as a `POST /db/:db/query` on that
 database); registering cards, working sets, imports and offline mode need a
 global token.
 
+### Designs
+
+With barrel_design in the release (the `design_server` profile, OTP 29),
+designs and their views; 501 `designs_unavailable` without it. See the
+[REST guide](https://github.com/barrel-db/barrel/blob/main/docs/guides/rest-server.md#designs-and-views).
+
+```
+GET    /db/:db/_design                           installed designs
+GET    /db/:db/_design/_published                publication states
+GET    /db/:db/_design/:name                     a manifest as JSON
+PUT    /db/:db/_design/:name                     install (admin; Wasm needs a global principal)
+DELETE /db/:db/_design/:name                     uninstall (?withdraw=true)
+GET    /db/:db/_design/:name/_view/:view         query
+POST   /db/:db/_design/:name/_view/:view/_refresh
+GET    /db/:db/_design/:name/_view/:view/_status
+POST   /db/:db/_design/:name/_view/:view/_rebuild (admin)
+```
+
+Settings under `designs`: `wasm_installers` (`global` or `db_admins`),
+`allow_unauthenticated_management` and `max_install_body`.
+
 ### MCP
 
 When `mcp` is enabled, `/mcp` serves the Model Context Protocol (`POST`, `GET`,

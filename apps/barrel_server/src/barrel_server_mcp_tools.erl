@@ -237,10 +237,7 @@ doc_put(#{<<"db">> := Name, <<"doc">> := Doc} = Args, Ctx) ->
     with_db(Name, Ctx, write, fun(Db) ->
         case Doc of
             #{<<"id">> := Id} when is_binary(Id) ->
-                case barrel:put_doc(Db, Doc, write_opts(Ctx, Args)) of
-                    {ok, Res} -> reply(barrel_server_http:jsonable(Res));
-                    Err -> err(Err)
-                end;
+                design_guard(Ctx, Name, Id, fun() -> doc_put(Db, Doc, Args, Ctx) end);
             _ ->
                 {tool_error, #{error => <<"missing_id">>,
                                hint => <<"the doc object needs an "
@@ -248,12 +245,28 @@ doc_put(#{<<"db">> := Name, <<"doc">> := Doc} = Args, Ctx) ->
         end
     end).
 
+%% Publication statements and barrel_design's catalog follow the same
+%% rules as over REST (barrel_server_design_guard).
+design_guard(Ctx, Db, Id, Fun) ->
+    case barrel_server_design_guard:check({mcp, Ctx}, Db, {doc, Id}, write) of
+        ok -> Fun();
+        {error, 403, Reason} -> {tool_error, #{error => atom_to_binary(Reason), db => Db}}
+    end.
+
+doc_put(Db, Doc, Args, Ctx) ->
+    case barrel:put_doc(Db, Doc, write_opts(Ctx, Args)) of
+        {ok, Res} -> reply(barrel_server_http:jsonable(Res));
+        Err -> err(Err)
+    end.
+
 doc_delete(#{<<"db">> := Name, <<"id">> := Id} = Args, Ctx) ->
     with_db(Name, Ctx, write, fun(Db) ->
-        case barrel:delete_doc(Db, Id, write_opts(Ctx, Args)) of
-            {ok, Res} -> reply(barrel_server_http:jsonable(Res));
-            Err -> err(Err)
-        end
+        design_guard(Ctx, Name, Id, fun() ->
+            case barrel:delete_doc(Db, Id, write_opts(Ctx, Args)) of
+                {ok, Res} -> reply(barrel_server_http:jsonable(Res));
+                Err -> err(Err)
+            end
+        end)
     end).
 
 %%====================================================================

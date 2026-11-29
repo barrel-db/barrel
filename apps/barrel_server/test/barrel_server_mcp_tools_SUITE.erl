@@ -23,7 +23,9 @@
     t_changes_cursor/1,
     t_branch_merge/1,
     t_capability_scoping/1,
-    t_server_token_full/1
+    t_server_token_full/1,
+    t_design_ids_mcp/1,
+    t_design_ids_mcp_open/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -39,8 +41,8 @@ groups() ->
         {open, [], [t_tools_list, t_db_doc_roundtrip, t_query_paging,
                     t_query_subscribe_rejected, t_search, t_ngram_search,
                     t_ngram_search_legacy_reindex, t_ngram_search_manifest_reindex,
-                    t_changes_cursor, t_branch_merge]},
-        {locked, [], [t_capability_scoping, t_server_token_full]}
+                    t_changes_cursor, t_branch_merge, t_design_ids_mcp_open]},
+        {locked, [], [t_capability_scoping, t_server_token_full, t_design_ids_mcp]}
     ].
 
 init_per_suite(Config) ->
@@ -467,3 +469,36 @@ call(C, Name, Args) ->
             Other
     end,
     {IsErr, Data}.
+
+%% Statement ids through MCP: a write-only capability is refused, admin
+%% may (the same rule as over REST).
+t_design_ids_mcp(Config) ->
+    Space = make_space(Config, "design_ids"),
+    {ok, WriteT, _} = barrel_caps:grant(Space, #{rights => [read, write]}),
+    {ok, AdminT, _} = barrel_caps:grant(Space, #{rights => [admin]}),
+    Id = <<"barrel_design:d:1:publish:00">>,
+    W = connect(#{auth => {bearer, WriteT}}),
+    {true, #{<<"error">> := <<"forbidden">>}} =
+        call(W, <<"doc_put">>, #{<<"db">> => Space, <<"doc">> => #{<<"id">> => Id}}),
+    {true, #{<<"error">> := <<"forbidden">>}} =
+        call(W, <<"doc_delete">>, #{<<"db">> => Space, <<"id">> => Id}),
+    barrel_mcp_client:close(W),
+    A = connect(#{auth => {bearer, AdminT}}),
+    {false, _} = call(A, <<"doc_put">>, #{<<"db">> => Space, <<"doc">> => #{<<"id">> => Id}}),
+    barrel_mcp_client:close(A),
+    ok.
+
+%% On an open server, refused unless unauthenticated management is on.
+t_design_ids_mcp_open(_Config) ->
+    {ok, _} = barrel_server_dbs:ensure(<<"mcp_design_open">>),
+    C = connect(#{}),
+    Doc = #{<<"id">> => <<"barrel_design:d:1:publish:00">>},
+    {true, #{<<"error">> := <<"auth_required">>}} =
+        call(C, <<"doc_put">>, #{<<"db">> => <<"mcp_design_open">>, <<"doc">> => Doc}),
+    application:set_env(barrel_server, designs, #{allow_unauthenticated_management => true}),
+    try
+        {false, _} = call(C, <<"doc_put">>, #{<<"db">> => <<"mcp_design_open">>, <<"doc">> => Doc})
+    after
+        application:unset_env(barrel_server, designs),
+        barrel_mcp_client:close(C)
+    end.
