@@ -81,7 +81,7 @@ The native projection reads the key from `customer` and `due_on` and sums `line_
 
 ## Measure the public paths
 
-The benchmark runs the same invoices through barrel_design with views disabled, the native projection, the Zig guest and a WAT guest emitting one row per invoice line, three trials in a fresh VM each with the mode order rotated. Each trial also runs two databases side by side, the limits and crash-recovery checks, two databases backfilling the Zig view beside a foreground writer under `node_jobs` 1 and 2 (a run where the second never ran two guest jobs at once fails), and grouped reads with a WAT sum reducer against `_sum`. Rows and totals are compared with a clean computation before a timing is kept. [Results](../../wasm-views.md#measured-public-paths) · [Harness](../../../../apps/barrel_design/bench/barrel_design_bench.erl)
+The benchmark runs the same invoices through barrel_design with views disabled, the native projection, the Zig guest and a WAT guest emitting one row per invoice line, three trials in a fresh VM each with the mode order rotated. Each trial also runs two databases side by side, the limits and crash-recovery checks, two databases backfilling the Zig view beside a foreground writer under `node_jobs` 1 and 2 (a run where the second never ran two guest jobs at once fails), and grouped reads with a WAT sum reducer against `_sum`. Rows and totals are compared with a clean computation before a timing is kept. [Results](../../wasm-views.md#measured-performance) · [Harness](../../../../apps/barrel_design/bench/barrel_design_bench.erl)
 
 ```sh
 make -C docs/architecture/examples/receivables design-bench
@@ -114,11 +114,34 @@ make -C docs/architecture/examples/receivables run
 
 ### Reproduce the measurements
 
-Run the following target on the same checkout to measure writes with views disabled, a native Erlang map and the finite-fuel Zig map. It runs each mode three times with a fresh Erlang VM and fresh databases, rotates the order, and prints one CSV row per run. The benchmark checks each customer’s saved rows, their order, subtotal and guest-call counts before reporting timings. [Measurement method and results](../../wasm-views.md#measured-invoice-indexing-performance) · [Recorded CSV](benchmark-2026-11-27.csv) · [Benchmark source](receivables_bench.erl)
+Run the following target on the same checkout to measure writes with views disabled, a native Erlang map and the finite-fuel Zig map. It runs each mode three times with a fresh Erlang VM and fresh databases, rotates the order, and prints one CSV row per run. The benchmark checks each customer’s saved rows, their order, subtotal and guest-call counts before reporting timings. [Results](#prototype-results) · [Recorded CSV](benchmark-2026-11-27.csv) · [Benchmark source](receivables_bench.erl)
 
 ```sh
 make -C docs/architecture/examples/receivables bench
 ```
+
+### Prototype results
+
+On 27 November 2026, the finite-fuel Zig map backfilled **3,076–4,456 source invoices/s** over three trials. The native Erlang map backfilled **6,365–7,421/s** through the same selector, worker and RocksDB row writes. Each Wasm run made **one module load and 1,600 guest calls** for 1,600 matching invoices. Checking all customer categories, repeating the query and refreshing the current index added **zero** calls. [Per-trial CSV](benchmark-2026-11-27.csv) · [Benchmark source](receivables_bench.erl)
+
+| Measurement | Views disabled | Native Erlang | Zig/Wasm, finite fuel |
+|---|---:|---:|---:|
+| Initial backfill, source documents/s | n/a | 6,365–7,421 | 3,076–4,456 |
+| Initial backfill, emitted rows/s | n/a | 5,092–5,937 | 2,461–3,565 |
+| Foreground write p95, µs | 160–169 | 203–282 | 198–217 |
+| Foreground write p99, µs | 200–211 | 294–592 | 253–327 |
+| Catch-up after the write burst, ms | n/a | 37.9–57.5 | 137.6–155.0 |
+| Warm category query p95, µs | n/a | 125–474 | 122–401 |
+| Warm category query p99, µs | n/a | 161–663 | 173–458 |
+| Already-current refresh p95, µs | n/a | 7–30 | 14–19 |
+
+**Workload.** Each run seeded 1,000 invoices, then timed 1,000 more individual source writes from one producer. Every fifth invoice was paid. In the two indexed modes each phase yielded 800 rows distributed across 64 customers. The backfill timer started with worker creation after seeding and stopped when a passive wait observed the seed checkpoint. The catch-up timer started when the live write loop returned and included capturing and waiting for its fixed source checkpoint. The indexer polled every 25 ms when idle and processed batches of 32. Source and view used separate Barrel/RocksDB databases with default writes (`sync => false`). The disabled case measured the same source writes. [Indexer](receivables_index.erl) · [Shared selector and row writer](receivables.erl#L101)
+
+**Reads and reuse.** After catch-up, the harness checked every customer’s invoice IDs, due-date order, balances and subtotal. It then warmed one customer query and timed 100 reads of its 25 saved rows, including the Erlang subtotal. It also timed 100 explicit refreshes of the current index. Erlang call counters recorded `wasm:load/1` and `wasm_instance_worker:call/4` before and after the reads and refreshes. The first load of the 1,382-byte binary into the running engine took 6.026–6.405 ms across the three Wasm runs. Guest compilation, file reading and first load were outside the backfill timer. Each map used fresh state, 50,000 fuel, at most four host calls, one 64 KiB guest page and a 100 ms deadline. [Guest and host limits](receivables.erl#L148)
+
+**Reproduction.** Apple M4 Pro, 14 cores, 48 GB RAM, macOS 27.2 arm64, Erlang/OTP 29.1.2 (ERTS 17.1.1), two online schedulers (`+S 2:2`), Zig 0.17.1 and `erlang_wasm` 0.11.2. The run used Barrel base commit `b5bfbc55ffa8a50bb5929c87fb7d5dfe702d42db` plus the example and benchmark linked here. The Wasm SHA-256 was `e0eed529a02f81ffb18e4f7c7f3c60a3459ca18eb1fb858167ad7f69ee23dbda`. Nine VMs ran sequentially with fresh databases, rotating the mode order across three trials. The OS file cache was shared. Table entries give the minimum and maximum of the three per-run values. Percentiles use nearest rank within each run. [Build and benchmark commands](#reproduce-the-measurements) · [Per-trial CSV in microseconds](benchmark-2026-11-27.csv)
+
+Both enabled modes raised foreground write p95 above the disabled control. The native index finished backfill and caught up sooner. Both modes read saved rows through the same BQL path and their warm query ranges overlap. This prototype publishes individual rows and keeps its checkpoint in memory. Sustained traffic, peak node memory, disk amplification, refresh with a backlog, durable generation publication and restart recovery are measured on barrel_design itself. [barrel_design measurements](../../wasm-views.md#measured-performance)
 
 ### Query the saved rows with BQL
 
@@ -160,7 +183,7 @@ The clerk wants the statement to include the just-imported `inv-103`. The exampl
 
 Refresh captures the current source sequence, wakes the background worker if it is behind and returns the indexed checkpoint once it covers that sequence. A current view returns immediately. Concurrent refreshes share the worker. The default wait is one second. Pass `#{timeout_ms => 5000}` as a second argument for a five-second wait. If the deadline expires the caller gets `{error, timeout}` and automatic indexing continues. [Runnable refresh](receivables.erl#L41)
 
-The example worker reads up to 32 changes at a time. A full batch triggers an immediate check for more work. After a shorter batch the worker checks again in 25 ms. It advances its in-memory checkpoint after applying the batch, including removals. The fixture uses one source writer and fresh databases on each run. barrel_design adds durable checkpoints and atomic publication for concurrent readers. [Background worker](receivables_index.erl) · [Maintenance trade-offs](../../wasm-views.md#when-to-update-a-view)
+The example worker reads up to 32 changes at a time. A full batch triggers an immediate check for more work. After a shorter batch the worker checks again in 25 ms. It advances its in-memory checkpoint after applying the batch, including removals. The fixture uses one source writer and fresh databases on each run. barrel_design adds durable checkpoints and atomic publication for concurrent readers. [Background worker](receivables_index.erl) · [Maintenance trade-offs](../../wasm-views.md#when-a-view-updates)
 
 Matching changes get a fresh Wasm instance with 50,000 fuel, a 100 ms deadline, four host calls and one 64 KiB guest memory page. One module load and four guest calls cover the three initially open invoices and the imported invoice. All four BQL reads use the saved rows. [Guest invocation](receivables.erl#L148)
 

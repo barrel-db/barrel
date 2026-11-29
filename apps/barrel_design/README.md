@@ -32,7 +32,7 @@ Install a design and read a category total:
 ```
 
 - Guide: [Maintained views](../../docs/guides/design-views.md).
-- Design, measurements and limits: [Barrel design templates and WebAssembly views](../../docs/architecture/wasm-views.md).
+- Design, measurements and limits: [How barrel_design works](../../docs/architecture/wasm-views.md).
 - Runnable example and benchmark: [receivables](../../docs/architecture/examples/receivables/README.md).
 
 - Rust guests: [`guests/rust`](guests/rust/README.md).

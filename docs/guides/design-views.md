@@ -254,7 +254,7 @@ application:set_env(barrel_design, published,
 - A name installed locally and a published one never mix: a statement for a locally installed name is reported `local_install`, and a local install or uninstall of a published name answers `{error, {published_design, Name}}`.
 - Narrow the trust and call `barrel_design:reconcile/1` to stop a published design; its views stop, its cursors close and none of its guest code runs after that. Trust is checked again from the accepted record alone, so it holds after the statement is gone.
 
-The statement format, with a test vector, is in the [architecture note](../architecture/wasm-views.md#publication).
+The statement format, with a test vector, is in the [architecture note](../architecture/wasm-views.md#the-statement).
 
 ## Over HTTP
 
