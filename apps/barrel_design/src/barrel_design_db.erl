@@ -432,11 +432,22 @@ statement_id(_) -> false.
 %% again changes nothing.
 %% A database that closed under it is left as it is: its process sees the
 %% close next and unbinds, and the next bind reconciles again.
-do_reconcile(#{db := Db} = S) ->
+do_reconcile(#{db := Db, instance := Inst} = S) ->
     Policy = barrel_design_publish:policy(),
-    case {barrel_design_publish:statements(Db, Policy), barrel_design_catalog:records(Db)} of
-        {{ok, Entries}, {ok, Records}} -> do_reconcile(Entries, Records, Policy, S);
-        _ -> S
+    try
+        case {barrel_design_publish:statements(Db, Policy), barrel_design_catalog:records(Db)} of
+            {{ok, Entries}, {ok, Records}} -> do_reconcile(Entries, Records, Policy, S);
+            _ -> S
+        end
+    catch
+        %% a call to the database process that ended because the database
+        %% closed between two of the reads
+        exit:Exit:Stack ->
+            case {Exit, barrel_docdb:db_instance_id(Db)} of
+                {{_, {gen_server, call, _}}, {ok, Inst}} -> erlang:raise(exit, Exit, Stack);
+                {{_, {gen_server, call, _}}, _} -> S;
+                _ -> erlang:raise(exit, Exit, Stack)
+            end
     end.
 
 do_reconcile(Entries, Records, Policy, S) ->
