@@ -4,7 +4,7 @@ Barrel views keep a list current as documents change: which invoices are open, a
 
 A design is a named, versioned collection of views installed in a barrel_docdb database. Each view selects documents with a BQL condition and turns each one into ordered key/value rows, from document paths or from a WebAssembly map, totalled with `_sum`, `_count` or a Wasm reducer at read time. Use it when an application asks for the same categorized lists and totals over and over. Designs can be published to other nodes as signed statements that each node admits under its own trust policy.
 
-The app is optional and needs Erlang/OTP 29 (its runtime, erlang_wasm 0.13.0, requires it). Build and test it from the repository root:
+The app is optional and needs Erlang/OTP 29 (its runtime, erlang_wasm 0.14.0, requires it). Build and test it from the repository root:
 
 ```sh
 # from the repository root
