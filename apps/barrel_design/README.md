@@ -12,7 +12,7 @@ rebar3 as design compile
 rebar3 as design ct --dir apps/barrel_design/test
 ```
 
-Start with [Your first view](../../docs/guides/design-views.md#your-first-view): open invoices for one customer and their total, with no toolchain. Install a design and read a category total:
+Start with [Your first view](https://github.com/barrel-db/barrel/blob/main/docs/guides/design-views.md#your-first-view): open invoices for one customer and their total, with no toolchain. Install a design and read a category total:
 
 ```erlang
 Db = <<"billing">>,   %% the database of "Your first view", with its two invoices
@@ -43,11 +43,11 @@ View = #{select => <<"SELECT * FROM db WHERE type = 'sale'">>,
            <<"customer">> => <<"Ada">>, <<"cents">> => 1250}]).
 ```
 
-- Guide: [Maintained views](../../docs/guides/design-views.md).
-- Design, measurements and limits: [How barrel_design works](../../docs/architecture/wasm-views.md).
-- Runnable example and benchmark: [receivables](../../docs/architecture/examples/receivables/README.md).
+- Guide: [Maintained views](https://github.com/barrel-db/barrel/blob/main/docs/guides/design-views.md).
+- Design, measurements and limits: [How barrel_design works](https://github.com/barrel-db/barrel/blob/main/docs/architecture/wasm-views.md).
+- Runnable example and benchmark: [receivables](https://github.com/barrel-db/barrel/blob/main/docs/architecture/examples/receivables/README.md).
 
-- Rust guests: [`guests/rust`](guests/rust/README.md).
-- Over HTTP: the `design_server` profile ([REST guide](../../docs/guides/rest-server.md#designs-and-views)).
+- Rust guests: [`guests/rust`](https://github.com/barrel-db/barrel/blob/main/apps/barrel_design/guests/rust/README.md).
+- Over HTTP: the `design_server` profile ([REST guide](https://github.com/barrel-db/barrel/blob/main/docs/guides/rest-server.md#designs-and-views)).
 
 The test guests in `test/guests` rebuild, from the repository root, with `make -C apps/barrel_design/test/guests` (wasm-tools 1.256.0, Zig 0.17.1, the pinned Rust toolchain for `make -C apps/barrel_design/test/guests rust`).
