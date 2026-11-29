@@ -6,7 +6,11 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([crash_before_publication/1, crash_after_publication/1, app_restart_resumes/1,
-         same_name_recreation/1, restore_rebuilds/1, branch_indexes_itself/1]).
+         same_name_recreation/1, restore_rebuilds/1, branch_indexes_itself/1,
+         restart_race/1, restart_race_rebind/1, dies_during_set_definition/1,
+         slow_view_during_upgrade/1, removed_while_restart_pending/1,
+         removed_by_upgrade_while_restart_pending/1, reconnect_cadence/1,
+         missing_db_workers_detach/1, close_reopen_resumes/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -20,7 +24,10 @@
 
 all() ->
     [crash_before_publication, crash_after_publication, app_restart_resumes,
-     same_name_recreation, restore_rebuilds, branch_indexes_itself].
+     same_name_recreation, restore_rebuilds, branch_indexes_itself, restart_race,
+     restart_race_rebind, dies_during_set_definition, slow_view_during_upgrade,
+     removed_while_restart_pending, removed_by_upgrade_while_restart_pending,
+     reconnect_cadence, missing_db_workers_detach, close_reopen_resumes].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config),
@@ -37,6 +44,8 @@ init_per_testcase(Case, Config) ->
 
 end_per_testcase(_Case, Config) ->
     _ = meck:unload(),
+    [application:unset_env(barrel_design, K) || K <- [view_restart_ms, view_call_timeout_ms,
+                                                      detach_ms]],
     Db = ?config(db, Config),
     _ = barrel_design:uninstall(Db, <<"ar">>),
     _ = barrel_docdb:delete_db(Db),
@@ -185,3 +194,259 @@ branch_indexes_itself(Config) ->
         _ = barrel_design:uninstall(Branch, <<"ar">>),
         _ = barrel_docdb:delete_db(Branch)
     end.
+
+%%====================================================================
+%% One writer per view
+%%====================================================================
+
+design_v2() ->
+    barrel_design_test_util:design(<<"ar">>, 2, #{<<"open">> => #{
+        select => ?SELECT,
+        key => [#{path => [<<"customer">>], type => text, category => true}],
+        value => #{sum => [<<"line_cents">>]}, reduce => '_sum'}}).
+
+check_v2(Db) ->
+    ok = wait_caught_up(Db, ?V),
+    {ok, Got} = all_rows(Db, ?V),
+    ?assertEqual(recompute(Db, normalized_view(design_v2(), <<"open">>)), Got),
+    Got.
+
+%% Every live indexer of the view, found by process, not by registry.
+view_workers(Db) ->
+    Vid = barrel_design_index:view_id(<<"ar">>, <<"open">>),
+    [P || P <- processes(),
+          proc_lib:translate_initial_call(P) =:= {barrel_design_view, init, 1},
+          try sys:get_state(P, 1000) of
+              #{db := Db, vid := Vid} -> true;
+              _ -> false
+          catch
+              _:_ -> false
+          end].
+
+one_writer(Db) ->
+    [W] = view_workers(Db),
+    {ok, #{views := #{?V := #{pid := W}}}} = barrel_design_dbs:lookup(Db),
+    W.
+
+worker(Db) ->
+    {ok, #{pid := W}} = barrel_design_dbs:lookup(Db),
+    W.
+
+view_pid(Db) ->
+    {ok, #{views := #{?V := #{pid := P}}}} = barrel_design_dbs:lookup(Db),
+    P.
+
+%% Kill the view and return the restart its database process scheduled.
+kill_view_pending_restart(Db) ->
+    P = view_pid(Db),
+    W = worker(Db),
+    exit(P, crash),
+    ok = wait_until(fun() -> maps:is_key(?V, maps:get(restarts, sys:get_state(W))) end, 5000),
+    #{restarts := #{?V := Ref}} = sys:get_state(W),
+    %% readers stop seeing the dead indexer at once
+    {ok, #{views := Vs}} = barrel_design_dbs:lookup(Db),
+    ?assertNot(maps:is_key(?V, Vs)),
+    {P, W, Ref}.
+
+all_dead(Pids) ->
+    ok = wait_until(fun() -> not lists:any(fun erlang:is_process_alive/1, Pids) end, 5000).
+
+%% The delayed restart of a dead indexer arrives after an upgrade already
+%% started its replacement: it is dropped, and one writer remains.
+restart_race(Config) ->
+    Db = ?config(db, Config),
+    ok = application:set_env(barrel_design, view_restart_ms, 600000),
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    {P1, W, Ref} = kill_view_pending_restart(Db),
+    {ok, _} = barrel_design:install(Db, design_v2(), #{}),
+    W ! {restart, ?V, Ref},
+    _ = sys:get_state(W),
+    P2 = one_writer(Db),
+    seed(Db, 21, 30),
+    check_v2(Db),
+    ?assertEqual(P2, one_writer(Db)),
+    ok = barrel_design:uninstall(Db, <<"ar">>),
+    all_dead([P1, P2]).
+
+%% The same across a database close and reopen before the stale restart
+%% arrives.
+restart_race_rebind(Config) ->
+    Db = ?config(db, Config),
+    ok = application:set_env(barrel_design, view_restart_ms, 600000),
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    {P1, W, Ref} = kill_view_pending_restart(Db),
+    ok = barrel_docdb:close_db(Db),
+    {ok, _} = barrel_docdb:create_db(Db),
+    ok = wait_until(fun() ->
+        case barrel_design_dbs:lookup(Db) of
+            {ok, #{views := #{?V := _}}} -> true;
+            _ -> false
+        end
+    end, 10000),
+    W ! {restart, ?V, Ref},
+    _ = sys:get_state(W),
+    P2 = one_writer(Db),
+    seed(Db, 21, 30),
+    ?assertEqual(30, length(check(Db))),
+    ?assertEqual(P2, one_writer(Db)),
+    ok = barrel_design:uninstall(Db, <<"ar">>),
+    all_dead([P1, P2]).
+
+%% The indexer dies while its database process waits on set_definition:
+%% the replacement starts only once it is gone.
+dies_during_set_definition(Config) ->
+    Db = ?config(db, Config),
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    P1 = view_pid(Db),
+    ok = sys:suspend(P1),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {installed, barrel_design:install(Db, design_v2(), #{})} end),
+    ok = wait_until(fun() -> queued_set_definition(P1) end, 5000),
+    exit(P1, kill),
+    {ok, _} = receive {installed, R} -> R after 20000 -> error(install_hung) end,
+    P2 = one_writer(Db),
+    ?assertNotEqual(P1, P2),
+    check_v2(Db),
+    ok = barrel_design:uninstall(Db, <<"ar">>),
+    all_dead([P1, P2]).
+
+%% The indexer stays alive past the call deadline: it is stopped and
+%% gone before its replacement starts, so it never applies the queued
+%% definition beside it.
+slow_view_during_upgrade(Config) ->
+    Db = ?config(db, Config),
+    ok = application:set_env(barrel_design, view_call_timeout_ms, 200),
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    P1 = view_pid(Db),
+    ok = sys:suspend(P1),
+    {ok, _} = barrel_design:install(Db, design_v2(), #{}),
+    _ = is_process_alive(P1) andalso sys:resume(P1),
+    ?assertNot(is_process_alive(P1)),
+    P2 = one_writer(Db),
+    {ok, #{signature := Sig}} = barrel_design:status(Db, ?V),
+    Want = binary:encode_hex(barrel_design_manifest:signature(
+                                 normalized_view(design_v2(), <<"open">>)), lowercase),
+    ?assertEqual(Want, Sig),
+    seed(Db, 21, 25),
+    check_v2(Db),
+    ?assertEqual(P2, one_writer(Db)).
+
+queued_set_definition(Pid) ->
+    {messages, Msgs} = process_info(Pid, messages),
+    lists:any(fun({'$gen_call', _, {set_definition, _, _, _}}) -> true; (_) -> false end, Msgs).
+
+%% Keys of every generation of the view, and its state record.
+view_keys(Db) ->
+    {ok, #{store := Store}} = barrel_design_dbs:lookup(Db),
+    Vid = barrel_design_index:view_id(<<"ar">>, <<"open">>),
+    Rows = lists:sum([barrel_design_store:fold(Store, P, barrel_design_key:after_prefix(P),
+                                               fun(_, _, N) -> {ok, N + 1} end, 0, undefined)
+                      || T <- [<<"r">>, <<"b">>, <<"e">>], P <- [<<T/binary, Vid/binary>>]]),
+    {Rows, barrel_design_index:read_state(Store, Vid)}.
+
+%% A view uninstalled while its restart is pending: its rows and state
+%% go, the restart starts nothing, and installing the name again builds
+%% from the current documents.
+removed_while_restart_pending(Config) ->
+    Db = ?config(db, Config),
+    ok = application:set_env(barrel_design, view_restart_ms, 600000),
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    {P1, W, Ref} = kill_view_pending_restart(Db),
+    ok = barrel_design:uninstall(Db, <<"ar">>),
+    ?assertEqual({0, not_found}, view_keys(Db)),
+    W ! {restart, ?V, Ref},
+    _ = sys:get_state(W),
+    ?assertEqual([], view_workers(Db)),
+    seed(Db, 21, 25),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    ?assertEqual(25, length(check(Db))),
+    all_dead([P1]).
+
+%% The same when an upgrade removes the view.
+removed_by_upgrade_while_restart_pending(Config) ->
+    Db = ?config(db, Config),
+    ok = application:set_env(barrel_design, view_restart_ms, 600000),
+    Other = #{select => ?SELECT, key => #{path => [<<"customer">>], type => text},
+              value => #{sum => [<<"line_cents">>]}, reduce => '_sum'},
+    #{views := Open} = design(),
+    Two = (design())#{views := Open#{<<"other">> => Other}},
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, Two, #{}),
+    check(Db),
+    {P1, W, Ref} = kill_view_pending_restart(Db),
+    {ok, _} = barrel_design:install(Db, (design())#{version => 2,
+                                                     views => #{<<"other">> => Other}}, #{}),
+    ?assertEqual({0, not_found}, view_keys(Db)),
+    W ! {restart, ?V, Ref},
+    _ = sys:get_state(W),
+    ?assertEqual([], view_workers(Db)),
+    {ok, _} = barrel_design:install(Db, (design())#{version => 3}, #{}),
+    ?assertEqual(20, length(check(Db))),
+    all_dead([P1]).
+
+%%====================================================================
+%% Reconnects and idle workers
+%%====================================================================
+
+%% Repeated calls for a missing database keep one reconnect timer.
+reconnect_cadence(_Config) ->
+    ok = application:set_env(barrel_design, detach_ms, 600000),
+    Db = <<"rc_absent">>,
+    [_ = barrel_design:install(Db, design(), #{}) || _ <- lists:seq(1, 50)],
+    #{pids := #{Db := W}} = sys:get_state(barrel_design_dbs),
+    S = trace:session_create(reconnects, self(), []),
+    _ = trace:process(S, W, true, ['receive']),
+    receive after 2000 -> ok end,
+    _ = trace:session_destroy(S),
+    N = count_opens(0),
+    ct:pal("reconnect attempts in 2 s: ~p", [N]),
+    ?assert(N =< 8),
+    ok = barrel_design_dbs:stop(Db).
+
+count_opens(N) ->
+    receive
+        {trace, _, 'receive', {open, _}} -> count_opens(N + 1);
+        {trace, _, 'receive', _} -> count_opens(N)
+    after 100 -> N
+    end.
+
+%% Workers for missing databases stop after detach_ms.
+missing_db_workers_detach(_Config) ->
+    ok = application:set_env(barrel_design, detach_ms, 300),
+    Base = map_size(maps:get(pids, sys:get_state(barrel_design_dbs))),
+    Names = [<<"rc_gone_", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 20)],
+    [_ = barrel_design:install(N, design(), #{}) || N <- Names],
+    ok = wait_until(fun() ->
+        map_size(maps:get(pids, sys:get_state(barrel_design_dbs))) =< Base
+    end, 5000).
+
+%% A closed and reopened database: the view resumes at its generation,
+%% its checkpoint covering the earlier writes.
+close_reopen_resumes(Config) ->
+    Db = ?config(db, Config),
+    seed(Db, 1, 20),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    {ok, #{generation := G, checkpoint := #{last_seq := Cp}}} = barrel_design:status(Db, ?V),
+    ok = barrel_docdb:close_db(Db),
+    {ok, _} = barrel_docdb:create_db(Db),
+    ok = wait_until(fun() ->
+        case barrel_design:status(Db, ?V) of
+            {ok, #{checkpoint := #{last_seq := C}}} -> C >= Cp;
+            _ -> false
+        end
+    end, 10000),
+    {ok, #{generation := G}} = barrel_design:status(Db, ?V),
+    seed(Db, 21, 24),
+    ?assertEqual(24, length(check(Db))),
+    {ok, #{generation := G}} = barrel_design:status(Db, ?V).

@@ -15,7 +15,7 @@
 -module(barrel_design_index).
 
 -export([view_id/2, state_key/1, read_state/2, read_state/3, state_op/2, persisted_states/1]).
--export([doc_ops/6, reverse_keys/3, generation_ranges/2]).
+-export([doc_ops/6, reverse_keys/3, generation_ranges/2, view_ranges/1]).
 -export([query/6, bounds_for/2, resume_key/2, reduce_mode/2]).
 
 -define(MAX_LIMIT, 10000).
@@ -68,6 +68,13 @@ err_key(V, G, Id) -> <<"e", V/binary, G:32, Id/binary>>.
 generation_ranges(V, G) ->
     [{P, barrel_design_key:after_prefix(P)}
      || P <- [row_prefix(V, G), <<"b", V/binary, G:32>>, <<"e", V/binary, G:32>>]].
+
+%% @doc Key ranges holding every generation of a view: its rows,
+%% reverse entries and errors, whatever its persisted state says.
+-spec view_ranges(binary()) -> [{binary(), binary()}].
+view_ranges(V) ->
+    [{P, barrel_design_key:after_prefix(P)} || P <- [<<"r", V/binary>>, <<"b", V/binary>>,
+                                                     <<"e", V/binary>>]].
 
 %% @doc Reverse entry keys for a batch of document ids.
 -spec reverse_keys(binary(), non_neg_integer(), [binary()]) -> [binary()].
