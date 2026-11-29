@@ -14,7 +14,8 @@
 %% a view stored by an earlier release keeps its signature.
 -module(barrel_design_manifest).
 
--export([normalize/1, signature/1, modules/1, view_modules/1, default_limits/0]).
+-export([normalize/1, signature/1, modules/1, view_modules/1, default_limits/0, canonical/1,
+         to_json/1]).
 -export([selector/1, selected/2]).
 
 -define(NAME_MAX, 64).
@@ -275,7 +276,59 @@ signature(View) ->
 untitled({array, Comps}) -> {array, [maps:remove(title, C) || C <- Comps]};
 untitled({scalar, Comp}) -> {scalar, maps:remove(title, Comp)}.
 
+%% @doc A normalized design as JSON values: binary keys, texts, numbers,
+%% lists; digests as lowercase hex. normalize/1 gives the design back.
+-spec to_json(design()) -> map().
+to_json(#{name := Name, version := Version, views := Views} = D) ->
+    Base = #{<<"name">> => Name, <<"version">> => Version,
+             <<"views">> => maps:map(fun(_, V) -> view_json(V) end, Views)},
+    case D of
+        #{title := T} -> Base#{<<"title">> => T};
+        _ -> Base
+    end.
+
+view_json(#{select := Sel, map := Map, key := Key, value := Value, reduce := Reduce,
+            limits := Limits, build := Build} = V) ->
+    Base = #{<<"select">> => Sel, <<"map">> => map_json(Map), <<"key">> => key_json(Key),
+             <<"value">> => value_json(Value), <<"reduce">> => reduce_json(Reduce),
+             <<"limits">> => maps:fold(fun(K, X, Acc) -> Acc#{atom_to_binary(K) => X} end,
+                                       #{}, Limits),
+             <<"build">> => atom_to_binary(Build)},
+    case V of
+        #{title := T} -> Base#{<<"title">> => T};
+        _ -> Base
+    end.
+
+map_json(native) -> <<"native">>;
+map_json(#{abi := Abi, module := D, export := E, fields := Fields}) ->
+    #{<<"abi">> => Abi, <<"module">> => binary:encode_hex(D, lowercase), <<"export">> => E,
+      <<"fields">> => [#{<<"path">> => P, <<"type">> => type_json(T)} || {P, T} <- Fields]}.
+
+key_json({array, Comps}) -> [comp_json(C) || C <- Comps];
+key_json({scalar, Comp}) -> comp_json(Comp).
+
+comp_json(C) ->
+    maps:fold(fun(type, T, Acc) -> Acc#{<<"type">> => type_json(T)};
+                 (category, B, Acc) -> Acc#{<<"category">> => B};
+                 (path, P, Acc) -> Acc#{<<"path">> => P};
+                 (title, T, Acc) -> Acc#{<<"title">> => T}
+              end, #{}, C).
+
+value_json(#{sum := P}) -> #{<<"sum">> => P};
+value_json(#{path := P, type := T}) -> #{<<"path">> => P, <<"type">> => type_json(T)};
+value_json(#{type := T}) -> #{<<"type">> => type_json(T)}.
+
+reduce_json(none) -> <<"none">>;
+reduce_json(R) when is_atom(R) -> atom_to_binary(R);
+reduce_json(#{module := D, export := E, value := #{type := T}}) ->
+    #{<<"module">> => binary:encode_hex(D, lowercase), <<"export">> => E,
+      <<"value">> => #{<<"type">> => type_json(T)}}.
+
+type_json({array, E}) -> <<"array:", (atom_to_binary(E))/binary>>;
+type_json(T) -> atom_to_binary(T).
+
 %% atoms and tuples become tagged binaries and lists
+-spec canonical(term()) -> term().
 canonical(M) when is_map(M) ->
     maps:from_list([{canonical_key(K), canonical(V)} || {K, V} <- maps:to_list(M)]);
 canonical(L) when is_list(L) -> [canonical(E) || E <- L];

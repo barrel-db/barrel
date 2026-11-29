@@ -332,6 +332,8 @@ map_changes(Changes, Olds, #{gen := G, def := Def} = Cursor, S) ->
     Unchanged = maps:from_list([{Id, unchanged} || #{id := Id} <- Changes -- Pending]),
     {ToMap, Skipped} = lists:partition(fun
         (#{deleted := true}) -> false;
+        %% publication statements are never a view's input
+        (#{id := <<"barrel_design:", _/binary>>}) -> false;
         (#{doc := Doc}) -> barrel_design_manifest:selected(maps:get(selector, Rt), Doc);
         (_) -> false
     end, Pending),

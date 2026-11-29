@@ -172,3 +172,15 @@ build_outside_signature_test() ->
     ?assertEqual(barrel_design_manifest:signature(Eager), barrel_design_manifest:signature(Lazy)),
     ?assertMatch({error, {invalid_build, _, later}}, barrel_design_manifest:normalize(
         R#{views := Vs#{<<"open_by_customer">> := Lazy0#{build => later}}})).
+
+%% A design's JSON form, as a statement carries it, normalizes back to it.
+json_roundtrip_test() ->
+    _ = rand:seed(exsss, {17, 19, 23}),
+    lists:foreach(fun(_) ->
+        {ok, N} = barrel_design_manifest:normalize(random_design()),
+        Json = barrel_design_manifest:to_json(N),
+        ?assertEqual(Json, json:decode(iolist_to_binary(json:encode(Json)))),
+        ?assertEqual({ok, N}, barrel_design_manifest:normalize(Json))
+    end, lists:seq(1, 300)),
+    {ok, R} = barrel_design_manifest:normalize(receivables()),
+    ?assertEqual({ok, R}, barrel_design_manifest:normalize(barrel_design_manifest:to_json(R))).

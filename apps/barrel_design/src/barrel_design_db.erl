@@ -11,7 +11,8 @@
 -module(barrel_design_db).
 -behaviour(gen_server).
 
--export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, pin/6]).
+-export([start_link/2, install/3, uninstall/2, view/2, list/1, call/2, pin/6, validate/3,
+         reconcile/1]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -24,6 +25,13 @@ install(Pid, Design, Modules) -> call(Pid, {install, Design, Modules}).
 uninstall(Pid, Name) -> call(Pid, {uninstall, Name}).
 view(Pid, Key) -> call(Pid, {view, Key}).
 list(Pid) -> call(Pid, list).
+
+%% @doc Check a design and its modules as install would, storing nothing.
+validate(Pid, Design, Modules) -> call(Pid, {validate, Design, Modules}).
+
+%% @doc Apply the database's publication statements now; returns the
+%% state of each name and statement.
+reconcile(Pid) -> call(Pid, reconcile).
 
 %% @doc Keep a reader's snapshot as a cursor of this database instance.
 pin(Pid, Inst, Vid, Gen, Snap, Modules) -> call(Pid, {pin, Inst, Vid, Gen, Snap, Modules}).
@@ -44,7 +52,8 @@ init({Db, Mode}) ->
     erlang:send_after(1000, self(), sweep_cursors),
     {ok, #{db => Db, mode => Mode, phase => waiting, views => #{}, designs => #{},
            store => undefined, instance => undefined, db_mon => undefined,
-           backoff => 50}, {continue, open}}.
+           backoff => 50, report => #{}, doc_seq => first, att_seq => first,
+           reconciled_at => 0}, {continue, open}}.
 
 handle_continue(open, S) ->
     open(S).
@@ -88,8 +97,13 @@ bind_store(Pid, Inst, Designs, #{db := Db} = S) ->
                     mode := restore},
             S2 = maps:fold(fun(_Name, Design, Acc) -> start_design(Design, Acc) end,
                            S1, Designs),
-            publish(S2),
-            {noreply, S2};
+            %% a decision written before a crash is finished from what the
+            %% store holds, not from memory
+            ok = sweep_orphans(S2),
+            S3 = do_reconcile(S2),
+            publish(S3),
+            erlang:send_after(poll_ms(), self(), statement_poll),
+            {noreply, S3};
         {error, Reason} ->
             %% the store may still be closing after a restart
             logger:notice("barrel_design: ~s store not open yet: ~p", [Db, Reason]),
@@ -116,21 +130,43 @@ handle_call({pin, Inst, Vid, Gen, Snap, Mods}, _From, #{db := Db, instance := In
 handle_call({pin, _, _, _, _, _}, _From, S) ->
     {reply, {error, unavailable}, S};
 handle_call({install, Design, Modules}, _From, S) ->
-    case do_install(Design, Modules, S) of
-        {ok, Reply, S1} -> publish(S1), {reply, {ok, Reply}, S1};
-        {error, _} = Error -> {reply, Error, S}
+    case local_allowed(Design, S) of
+        true ->
+            case do_install(Design, Modules, S) of
+                {ok, Reply, S1} -> publish(S1), {reply, {ok, Reply}, S1};
+                {error, _} = Error -> {reply, Error, S}
+            end;
+        Name ->
+            {reply, {error, {published_design, Name}}, S}
     end;
 handle_call({uninstall, Name}, _From, #{db := Db, designs := Designs} = S) ->
-    case maps:take(Name, Designs) of
-        {Design, Rest} ->
-            S1 = stop_design(Design, S#{designs := Rest}),
+    case {published_active(Db, Name), maps:take(Name, Designs)} of
+        {true, _} ->
+            {reply, {error, {published_design, Name}}, S};
+        {false, {Design, Rest}} ->
+            %% the record first: a crash after it is finished at bind
             ok = barrel_design_catalog:delete_design(Db, Name),
+            S1 = stop_design(Design, S#{designs := Rest}),
             ok = gc_modules(S1),
             publish(S1),
             {reply, ok, S1};
-        error ->
+        {false, error} ->
             {reply, {error, not_found}, S}
     end;
+handle_call({validate, Design0, Modules}, _From, #{db := Db} = S) ->
+    case barrel_design_manifest:normalize(Design0) of
+        {ok, Design} ->
+            case check_modules(Design, Modules, Db) of
+                ok -> {reply, {ok, Design}, S};
+                {error, _} = Error -> {reply, Error, S}
+            end;
+        {error, _} = Error ->
+            {reply, Error, S}
+    end;
+handle_call(reconcile, _From, S) ->
+    S1 = do_reconcile(S),
+    publish(S1),
+    {reply, {ok, maps:get(report, S1)}, S1};
 handle_call({view, Key}, _From, #{views := Views, store := Store, instance := Inst} = S) ->
     case maps:find(Key, Views) of
         {ok, #{pid := Pid, vid := Vid}} ->
@@ -143,6 +179,18 @@ handle_call(list, _From, #{designs := Designs} = S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
+handle_info(statement_poll, #{phase := open} = S) ->
+    erlang:send_after(poll_ms(), self(), statement_poll),
+    case statements_moved(S) of
+        {true, S1} ->
+            S2 = do_reconcile(S1),
+            publish(S2),
+            {noreply, S2};
+        {false, S1} ->
+            {noreply, S1}
+    end;
+handle_info(statement_poll, S) ->
+    {noreply, S};
 handle_info(sweep_cursors, #{db := Db} = S) ->
     Ttl = app_env(cursor_ttl_ms, 30000),
     ok = barrel_design_cursor:expire(Db, Ttl),
@@ -205,6 +253,233 @@ stop_pid(Pid) ->
     receive {'DOWN', Ref, process, Pid, _} -> ok
     after 5000 -> exit(Pid, kill)
     end.
+
+%%====================================================================
+%% Publication
+%%====================================================================
+
+poll_ms() -> app_env(statement_poll_ms, 1000).
+
+%% A local install or uninstall never replaces an active publication.
+local_allowed(Design, #{db := Db}) ->
+    case Design of
+        #{name := Name} when is_binary(Name) ->
+            case published_active(Db, Name) of
+                true -> Name;
+                false -> true
+            end;
+        #{<<"name">> := Name} when is_binary(Name) ->
+            case published_active(Db, Name) of
+                true -> Name;
+                false -> true
+            end;
+        _ -> true
+    end.
+
+published_active(Db, Name) ->
+    case barrel_design_catalog:record(Db, Name) of
+        {ok, #{origin := published, status := active}} -> true;
+        _ -> false
+    end.
+
+%% Whether a statement or one of its attachments changed since the last
+%% look, or a statement waits for modules and the periodic retry is due.
+statements_moved(#{db := Db, doc_seq := DocSeq, att_seq := AttSeq, report := Report,
+                   reconciled_at := At} = S) ->
+    {DocMoved, DocSeq1} = feed_moved(fun(Since) ->
+        barrel_docdb:get_changes(Db, Since, #{limit => 1000})
+    end, DocSeq, fun(#{id := Id}) -> statement_id(Id); (_) -> false end),
+    {AttMoved, AttSeq1} = feed_moved(fun(Since) ->
+        barrel_docdb:att_changes(Db, Since, #{limit => 1000})
+    end, AttSeq, fun(#{doc_id := Id}) -> statement_id(Id); (_) -> false end),
+    Waiting = lists:any(fun(#{statements := Sts}) ->
+                                lists:any(fun(#{state := St}) -> St =:= waiting_for_modules end, Sts)
+                        end, maps:values(Report)),
+    Due = Waiting andalso now_ms() - At >= app_env(reconcile_ms, 5000),
+    {DocMoved orelse AttMoved orelse Due, S#{doc_seq := DocSeq1, att_seq := AttSeq1}}.
+
+feed_moved(Read, Since, Relevant) ->
+    try Read(Since) of
+        {ok, [], Last} -> {false, Last};
+        {ok, Changes, Last} ->
+            case lists:any(Relevant, Changes) of
+                true -> {true, Last};
+                false -> feed_moved(Read, Last, Relevant)
+            end;
+        _ ->
+            %% a store without attachment sync: the periodic retry covers it
+            {false, Since}
+    catch
+        _:_ -> {false, Since}
+    end.
+
+statement_id(<<"barrel_design:", _/binary>>) -> true;
+statement_id(_) -> false.
+
+%% Every name with statements or a published record, decided from its
+%% mark and its trusted statements. The record is the commit point;
+%% starting, upgrading or stopping views follows it, and running this
+%% again changes nothing.
+do_reconcile(#{db := Db} = S) ->
+    Policy = barrel_design_publish:policy(),
+    Entries = barrel_design_publish:statements(Db, Policy),
+    {ok, Records} = barrel_design_catalog:records(Db),
+    ByName = lists:foldl(fun(#{statement := #{name := N}} = E, Acc) ->
+                                 maps:update_with(N, fun(L) -> [E | L] end, [E], Acc);
+                            (E, Acc) ->
+                                 maps:update_with(undefined, fun(L) -> [E | L] end, [E], Acc)
+                         end, #{}, Entries),
+    Names = lists:usort([N || N <- maps:keys(ByName), N =/= undefined]
+                        ++ [N || {N, #{origin := published}} <- maps:to_list(Records)]),
+    {S1, Report} = lists:foldl(fun(Name, {Acc, Rep}) ->
+        Record = maps:get(Name, Records, #{design => none, origin => published, mark => none,
+                                           provenance => none, status => none}),
+        {Acc1, Entry} = reconcile_name(Name, maps:get(Name, ByName, []), Record, Policy, Acc),
+        {Acc1, Rep#{Name => Entry}}
+    end, {S, #{}}, Names),
+    Others = [#{id => Id, state => St} || #{id := Id, state := St} <- maps:get(undefined, ByName, [])],
+    Report1 = case Others of
+        [] -> Report;
+        _ -> Report#{undefined => #{state => malformed, statements => Others}}
+    end,
+    S1#{report := Report1, reconciled_at := now_ms()}.
+
+reconcile_name(_Name, Entries, #{origin := local, design := D} = Record, _Policy, S)
+  when D =/= none ->
+    {S, report(Record, local_install, [E#{state := local_install} || E <- Entries])};
+reconcile_name(Name, Entries, Record, Policy, #{db := Db} = S) ->
+    Trusted = [E || #{state := trusted} = E <- Entries],
+    ProvTrusted = case Record of
+        #{provenance := #{} = P} -> barrel_design_publish:trusted_now(Db, P, Policy);
+        _ -> false
+    end,
+    case barrel_design_publish:decide(Record, Trusted, ProvTrusted) of
+        keep ->
+            {S, report(Record, name_state(Record), states(Record, Entries))};
+        refuse ->
+            R1 = Record#{design := none, status := refused_by_policy},
+            S1 = deactivate(Name, R1, S),
+            {S1, report(R1, refused_by_policy, states(R1, Entries))};
+        {conflict, N} ->
+            R1 = Record#{design := none, mark := #{version => N, action => conflict, manifest => null},
+                         provenance := none, status := version_conflict},
+            S1 = deactivate(Name, R1, S),
+            {S1, report(R1, version_conflict, states(R1, Entries))};
+        {withdraw, E} ->
+            #{statement := #{version := V}} = E,
+            R1 = Record#{design := none, origin := published,
+                         mark := #{version => V, action => withdraw, manifest => null},
+                         provenance := provenance(E), status := withdrawn},
+            S1 = deactivate(Name, R1, S),
+            {S1, report(R1, withdrawn, states(R1, Entries))};
+        {activate, E} ->
+            activate(Name, E, Record, Entries, S)
+    end.
+
+activate(Name, #{design := Design, statement := #{version := V, manifest := D}} = E, Record,
+         Entries, #{db := Db, designs := Designs} = S) ->
+    case barrel_design_publish:module_bytes(Db, E) of
+        {ok, Bytes} ->
+            case check_modules(Design, Bytes, Db) of
+                ok ->
+                    ok = store_modules(Design, Bytes, Db),
+                    R1 = Record#{design := Design, origin := published,
+                                 mark := #{version => V, action => publish, manifest => D},
+                                 provenance := provenance(E), status := active},
+                    ok = barrel_design_catalog:put_record(Db, Name, R1),
+                    S1 = case maps:find(Name, Designs) of
+                        {ok, Previous} -> upgrade(Previous, Design, S);
+                        error -> start_design(Design, S)
+                    end,
+                    S2 = S1#{designs := (maps:get(designs, S1))#{Name => Design}},
+                    ok = gc_modules(S2),
+                    {S2, report(R1, active, states(R1, Entries))};
+                {error, Why} ->
+                    {S, report(Record, name_state(Record),
+                               mark_entry(states(Record, Entries), E, {rejected, Why}))}
+            end;
+        Missing ->
+            State = case name_state(Record) of
+                none -> Missing;
+                Other -> Other
+            end,
+            {S, report(Record, State, mark_entry(states(Record, Entries), E, Missing))}
+    end.
+
+%% No guest code of a deactivated design runs once its record is
+%% written: its views stop, its reduce jobs are killed, its cursors go.
+deactivate(Name, Record, #{db := Db, designs := Designs, views := Views} = S) ->
+    ok = barrel_design_catalog:put_record(Db, Name, Record),
+    ok = barrel_design_slots:kill(Db, Name),
+    Vids = [Vid || {{N, _}, #{vid := Vid}} <- maps:to_list(Views), N =:= Name],
+    ok = barrel_design_cursor:release_views(Db, Vids),
+    S1 = case maps:take(Name, Designs) of
+        {Design, Rest} -> stop_design(Design, S#{designs := Rest});
+        error -> S
+    end,
+    ok = gc_modules(S1),
+    S1.
+
+provenance(#{id := Id, payload_digest := P, statement := #{key_id := K, db := Src, name := N}}) ->
+    #{statement_id => Id, payload_digest => P, key_id => K, source_db => Src, name => N}.
+
+name_state(#{status := active, origin := published}) -> active;
+name_state(#{status := S}) when S =:= withdrawn; S =:= version_conflict;
+                                S =:= refused_by_policy -> S;
+name_state(_) -> none.
+
+%% Each statement's state against the record: the accepted one, those
+%% ranked below, those of a conflicting version.
+states(#{mark := Mark, provenance := Prov}, Entries) ->
+    [E#{state := entry_state(E, Mark, Prov)} || E <- Entries].
+
+entry_state(#{state := trusted, id := Id}, _Mark, #{statement_id := Id}) -> accepted;
+entry_state(#{state := trusted, statement := #{version := V}},
+            #{version := V, action := conflict}, _Prov) -> version_conflict;
+entry_state(#{state := trusted, statement := St}, Mark, _Prov) when is_map(Mark) ->
+    case rank(St) < mark_rank(Mark) of
+        true -> superseded;
+        false -> trusted
+    end;
+entry_state(#{state := State}, _Mark, _Prov) -> State.
+
+mark_entry(Entries, #{id := Id}, State) ->
+    [case E of #{id := Id} -> E#{state := State}; _ -> E end || E <- Entries].
+
+rank(#{version := V, action := publish}) -> {V, 0};
+rank(#{version := V, action := withdraw}) -> {V, 2}.
+
+mark_rank(#{version := V, action := publish}) -> {V, 0};
+mark_rank(#{version := V, action := conflict}) -> {V, 1};
+mark_rank(#{version := V, action := withdraw}) -> {V, 2}.
+
+report(#{mark := Mark, provenance := Prov, origin := Origin}, State, Entries) ->
+    #{state => State, origin => Origin, mark => Mark, provenance => Prov,
+      statements => [statement_report(E) || E <- Entries]}.
+
+statement_report(E) ->
+    St = maps:get(statement, E, #{}),
+    maps:merge(maps:with([id, state], E), maps:with([action, version, key_id, db], St)).
+
+%% Views whose persisted state has no running design: what a decision
+%% left before a crash. Their rows and state go.
+sweep_orphans(#{store := Store, views := Views}) ->
+    Running = [Vid || #{vid := Vid} <- maps:values(Views)],
+    lists:foreach(fun({Vid, State}) ->
+        case lists:member(Vid, Running) of
+            true -> ok;
+            false -> ok = drop_state(Store, Vid, State)
+        end
+    end, barrel_design_index:persisted_states(Store)).
+
+drop_state(Store, Vid, State) ->
+    Gens = [G || #{gen := G} <- [maps:get(current, State, undefined),
+                                 maps:get(building, State, undefined)]],
+    [ok = barrel_design_store:delete_range(Store, L, U)
+     || G <- Gens, {L, U} <- barrel_design_index:generation_ranges(Vid, G)],
+    ok = barrel_design_store:write(Store, [{delete, barrel_design_index:state_key(Vid)}]).
+
+now_ms() -> erlang:monotonic_time(millisecond).
 
 %%====================================================================
 %% Install

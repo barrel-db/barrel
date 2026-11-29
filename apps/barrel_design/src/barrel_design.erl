@@ -6,7 +6,8 @@
 %% state, finite fuel, a deadline and memory limits.
 -module(barrel_design).
 
--export([install/3, uninstall/2, list/1, module/1]).
+-export([install/3, install/4, uninstall/2, uninstall/3, list/1, module/1]).
+-export([reconcile/1, published/1]).
 -export([query/3, release_cursor/2, refresh/2, refresh/3, rebuild/2, status/2]).
 -export([view_limits/2]).
 -export([preview/3, preview/4]).
@@ -133,6 +134,184 @@ module(Bytes) when is_binary(Bytes) ->
 module(Other) ->
     {error, {invalid_module, Other}}.
 
+%% @doc install/3, or with `#{publish => true}' a signed publication:
+%% the design is validated as install/3 would, signed with this node's
+%% `publisher' key when `may_sign' allows its name for this database,
+%% and written as a replicated statement with its modules attached.
+%% Receivers whose policy trusts the key install it from there; this
+%% node does too. Succeeds once this node's reconcile reports the
+%% statement accepted. A retry signs the same payload to the same
+%% document and completes whatever a failed attempt left undone.
+-spec install(binary(), map(), map(), map()) -> {ok, map()} | {error, term()}.
+install(Db, Design, Modules, #{publish := true}) ->
+    publish(Db, Design, Modules);
+install(Db, Design, Modules, _Opts) ->
+    install(Db, Design, Modules).
+
+publish(Db, Design0, Modules0) ->
+    maybe
+        ok ?= check_inputs(Design0, Modules0),
+        {ok, Modules} ?= module_bytes(Modules0),
+        {ok, Pid} ?= barrel_design_dbs:ensure(Db, install),
+        {ok, #{name := Name, version := Version} = Design} ?=
+            barrel_design_db:validate(Pid, Design0, Modules),
+        ok ?= publishable(Version),
+        {ok, KeyId, Priv} ?= publisher_for(Db, Name),
+        Mods = barrel_design_manifest:modules(Design),
+        St = #{action => publish, name => Name, version => Version, db => Db,
+               manifest => barrel_design_statement:manifest_digest(Design), modules => Mods,
+               key_id => KeyId},
+        {ok, Bytes} ?= module_sources(Db, Mods, Modules),
+        {ok, Id} ?= write_statement(Db, St, Priv, barrel_design_manifest:to_json(Design), Bytes),
+        accepted(Pid, Name, Id)
+    end.
+
+publishable(V) ->
+    case V =< barrel_design_statement:max_version() of
+        true -> ok;
+        false -> {error, {unpublishable_version, V}}
+    end.
+
+publisher_for(Db, Name) ->
+    Publisher = application:get_env(barrel_design, publisher, #{}),
+    case barrel_design_publish:signing_key() of
+        {ok, KeyId, Priv} ->
+            case barrel_design_publish:may_sign(Db, Name, Publisher) of
+                true -> {ok, KeyId, Priv};
+                false -> {error, not_allowed_to_publish}
+            end;
+        none ->
+            {error, not_allowed_to_publish}
+    end.
+
+%% The bytes of each module the statement carries: given now, or stored.
+module_sources(Db, Mods, Given) ->
+    lists:foldl(fun(D, {ok, Acc}) ->
+                        case maps:find(D, Given) of
+                            {ok, B} -> {ok, Acc#{D => B}};
+                            error ->
+                                case barrel_design_catalog:module_bytes(Db, D) of
+                                    {ok, B} -> {ok, Acc#{D => B}};
+                                    {error, _} ->
+                                        {error, {missing_module, binary:encode_hex(D, lowercase)}}
+                                end
+                        end;
+                   (_, Error) -> Error
+                end, {ok, #{}}, Mods).
+
+%% The statement document, written once: an existing document with the
+%% same signed body is left as it is, one with another body is an edit
+%% this node refuses to cover. Each missing attachment is added.
+write_statement(Db, St, Priv, ManifestBody, Bytes) ->
+    Doc = barrel_design_statement:document(St, barrel_design_statement:sign(
+                                                   barrel_design_statement:payload(St), Priv),
+                                           ManifestBody),
+    Id = maps:get(<<"id">>, Doc),
+    Written = case barrel_docdb:get_doc(Db, Id) of
+        {ok, Existing} ->
+            case maps:without([<<"_rev">>, <<"_attachments">>], Existing)
+                 =:= maps:without([<<"_rev">>], Doc) of
+                true -> ok;
+                false -> {error, {statement_edited, Id}}
+            end;
+        {error, not_found} ->
+            case barrel_docdb:put_doc(Db, Doc) of
+                {ok, _} -> ok;
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error ->
+            Error
+    end,
+    case Written of
+        ok -> attach_modules(Db, Id, Bytes);
+        {error, _} = E -> E
+    end.
+
+attach_modules(Db, Id, Bytes) ->
+    Result = maps:fold(fun(D, B, ok) ->
+                               Name = barrel_design_statement:attachment_name(D),
+                               case barrel_docdb:get_attachment_info(Db, Id, Name) of
+                                   {ok, #{digest := Name}} -> ok;
+                                   _ ->
+                                       case barrel_docdb:put_attachment(
+                                                Db, Id, Name, B,
+                                                #{expected_digest => Name, sync => true}) of
+                                           {ok, _} -> ok;
+                                           {error, _} = Error -> Error
+                                       end
+                               end;
+                          (_, _, Error) -> Error
+                       end, ok, Bytes),
+    case Result of
+        ok -> {ok, Id};
+        {error, _} = E -> E
+    end.
+
+accepted(Pid, Name, Id) ->
+    case barrel_design_db:reconcile(Pid) of
+        {ok, #{Name := #{statements := Sts} = Entry}} ->
+            case [St || #{id := I, state := St} <- Sts, I =:= Id] of
+                [accepted] -> {ok, #{statement => Id, state => maps:get(state, Entry)}};
+                [State | _] -> {error, {not_accepted, Id, State}};
+                [] -> {error, {not_accepted, Id, missing}}
+            end;
+        {ok, _} -> {error, {not_accepted, Id, missing}};
+        {error, _} = Error -> Error
+    end.
+
+%% @doc uninstall/2, or with `#{withdraw => true}' a signed withdrawal of
+%% the published version this node runs, written like a publication;
+%% it succeeds once this node's record shows it withdrawn.
+-spec uninstall(binary(), binary(), map()) -> ok | {error, term()}.
+uninstall(Db, Name, #{withdraw := true}) ->
+    maybe
+        {ok, #{mark := #{version := V, action := publish}}} ?= published_record(Db, Name),
+        {ok, KeyId, Priv} ?= publisher_for(Db, Name),
+        St = #{action => withdraw, name => Name, version => V, db => Db, manifest => null,
+               modules => [], key_id => KeyId},
+        {ok, Pid} ?= barrel_design_dbs:ensure(Db, install),
+        {ok, Id} ?= write_statement(Db, St, Priv, none, #{}),
+        case barrel_design_db:reconcile(Pid) of
+            {ok, #{Name := #{state := withdrawn}}} -> ok;
+            {ok, #{Name := #{state := State}}} -> {error, {not_withdrawn, Id, State}};
+            {ok, _} -> {error, {not_withdrawn, Id, missing}};
+            {error, _} = Error -> Error
+        end
+    end;
+uninstall(Db, Name, _Opts) ->
+    uninstall(Db, Name).
+
+published_record(Db, Name) ->
+    case barrel_design_catalog:record(Db, Name) of
+        {ok, #{origin := published, mark := #{action := publish}}} = Ok -> Ok;
+        {ok, _} -> {error, not_published};
+        not_found -> {error, not_found}
+    end.
+
+%% @doc Apply the database's publication statements now, as the
+%% database's process does when one arrives, and report every name:
+%% its `state' (`active', `withdrawn', `version_conflict',
+%% `refused_by_policy', `waiting_for_modules', `local_install'), its
+%% `origin', accepted `mark' and `provenance', and each statement's state.
+-spec reconcile(binary()) -> {ok, map()} | {error, term()}.
+reconcile(Db) ->
+    case attached(Db) of
+        {ok, #{pid := Pid}} -> barrel_design_db:reconcile(Pid);
+        {error, not_found} ->
+            case barrel_design_catalog:has_statements(Db) of
+                true ->
+                    {ok, Pid} = barrel_design_dbs:ensure(Db, restore),
+                    barrel_design_db:reconcile(Pid);
+                false ->
+                    {ok, #{}}
+            end
+    end.
+
+%% @doc The publication report of reconcile/1.
+-spec published(binary()) -> {ok, map()} | {error, term()}.
+published(Db) ->
+    reconcile(Db).
+
 %% @doc Remove a design, its views and their rows.
 -spec uninstall(binary(), binary()) -> ok | {error, term()}.
 uninstall(Db, Name) ->
@@ -199,6 +378,9 @@ query(Db, {Design, View}, Opts0) when is_binary(Db), is_map(Opts0) ->
                     %% waits, the scan and every guest call
                     Opts = Opts0#{deadline => request_deadline(Entry, Opts0)},
                     read(Entry, Opts);
+                {error, {unknown_view, _, _}} when is_map_key(continuation, Opts0) ->
+                    %% the view the cursor read is no longer served
+                    {error, stale_cursor};
                 {error, _} = Error -> Error
             end;
         {error, _} = Error -> Error
@@ -362,15 +544,16 @@ page(#{vid := Vid, store := Store, instance := Inst} = Entry, Snap, Gen, Resume,
 %% A grouped read of a view with a Wasm reducer runs its guest calls under
 %% one slot of the node's budget, taken before the request's deadline,
 %% with the generation's reducer module loaded for the page.
-with_reducer(#{db := Db}, #{reduce := #{module := D, export := E, value := VSpec},
-                            limits := L} = Def, Opts, Read) ->
+with_reducer(#{db := Db, design := Design}, #{reduce := #{module := D, export := E,
+                                                           value := VSpec},
+                                               limits := L} = Def, Opts, Read) ->
     case barrel_design_index:reduce_mode(Def, Opts) of
         {true, _, _} ->
             Deadline = maps:get(deadline, Opts, infinity),
             case reducer_module(Db, D) of
                 {ok, H} ->
                     try
-                        case barrel_design_slots:acquire(Db, Deadline) of
+                        case barrel_design_slots:acquire(Db, Deadline, Design) of
                             {ok, Slot} ->
                                 try Read(Opts#{reducer => reducer(H, D, E, VSpec, L, Slot, Deadline)})
                                 after barrel_design_slots:release(Slot)

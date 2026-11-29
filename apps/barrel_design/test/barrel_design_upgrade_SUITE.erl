@@ -6,8 +6,8 @@
 -module(barrel_design_upgrade_SUITE).
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
--export([resumes_at_old_generation/1, instance_marked/1, reinstall_unchanged/1,
-         new_write_indexed/1]).
+-export([resumes_at_old_generation/1, instance_marked/1, old_record_is_local/1,
+         reinstall_unchanged/1, new_write_indexed/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -15,7 +15,8 @@
 -import(barrel_design_test_util, [wait_until/2, wait_caught_up/2, all_rows/2, guest_calls/0]).
 
 all() ->
-    [resumes_at_old_generation, instance_marked, reinstall_unchanged, new_write_indexed].
+    [resumes_at_old_generation, instance_marked, old_record_is_local, reinstall_unchanged,
+     new_write_indexed].
 
 init_per_suite(Config) ->
     Priv = ?config(priv_dir, Config),
@@ -69,6 +70,17 @@ instance_marked(Config) ->
     Marker = filename:join(barrel_design_store:instance_dir(Db, Inst), "BARREL_DESIGN_INSTANCE"),
     {ok, Bin} = file:read_file(Marker),
     ?assertEqual(#{<<"db">> => Db, <<"instance">> => Inst}, json:decode(Bin)).
+
+%% Catalog documents from before marks existed are local installs.
+old_record_is_local(Config) ->
+    #{db := Db, installed := Installed} = ?config(expected, Config),
+    [begin
+         {ok, #{origin := local, mark := none, provenance := none, status := active,
+                design := #{name := Name}}} = barrel_design_catalog:record(Db, Name)
+     end || {#{name := Name}, _} <- Installed],
+    {ok, Rep} = barrel_design:published(Db),
+    [#{state := local_install} = maps:get(Name, Rep, #{state => local_install})
+     || {#{name := Name}, _} <- Installed].
 
 reinstall_unchanged(Config) ->
     #{db := Db, installed := Installed, module := Digest} = ?config(expected, Config),
