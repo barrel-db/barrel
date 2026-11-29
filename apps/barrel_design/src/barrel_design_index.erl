@@ -14,7 +14,7 @@
 %% and the state's checkpoint in one write batch.
 -module(barrel_design_index).
 
--export([view_id/2, state_key/1, read_state/2, read_state/3, state_op/2]).
+-export([view_id/2, state_key/1, read_state/2, read_state/3, state_op/2, persisted_states/1]).
 -export([doc_ops/6, reverse_keys/3, generation_ranges/2]).
 -export([query/6, bounds_for/2, resume_key/2, reduce_mode/2]).
 
@@ -33,6 +33,14 @@ view_id(Design, View) ->
     binary:part(crypto:hash(sha256, <<Design/binary, 0, View/binary>>), 0, 8).
 
 state_key(V) -> <<"s", V/binary>>.
+
+%% @doc Every view state the store holds, running or not.
+-spec persisted_states(barrel_design_store:store()) -> [{binary(), map()}].
+persisted_states(Store) ->
+    lists:reverse(barrel_design_store:fold(Store, <<"s">>, <<"t">>,
+        fun(<<"s", V:8/binary>>, Bin, Acc) -> {ok, [{V, binary_to_term(Bin)} | Acc]};
+           (_K, _V, Acc) -> {ok, Acc}
+        end, [], undefined)).
 
 -spec read_state(barrel_design_store:store(), binary()) -> {ok, map()} | not_found.
 read_state(Store, V) ->

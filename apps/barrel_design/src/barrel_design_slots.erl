@@ -14,8 +14,8 @@
 -module(barrel_design_slots).
 -behaviour(gen_server).
 
--export([start_link/0, acquire/1, acquire/2, bind/2, release/1, with/3, info/0,
-         reset_peaks/0]).
+-export([start_link/0, acquire/1, acquire/2, acquire/3, bind/2, release/1, with/3, info/0,
+         reset_peaks/0, kill/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -opaque slot() :: reference().
@@ -26,22 +26,33 @@ start_link() ->
 
 -spec acquire(binary()) -> {ok, slot()} | busy.
 acquire(Db) ->
-    gen_server:call(?MODULE, {acquire, Db, self()}, infinity).
+    gen_server:call(?MODULE, {acquire, Db, none, self()}, infinity).
 
 %% @doc Wait for a slot until `Deadline' (monotonic milliseconds).
 -spec acquire(binary(), integer() | infinity) -> {ok, slot()} | {error, timeout}.
 acquire(Db, Deadline) ->
-    acquire(Db, Deadline, 2).
+    acquire(Db, Deadline, none).
 
-acquire(Db, Deadline, Pause) ->
-    case acquire(Db) of
+%% @doc acquire/2 for the jobs of one design, which kill/2 can stop.
+-spec acquire(binary(), integer() | infinity, term()) -> {ok, slot()} | {error, timeout}.
+acquire(Db, Deadline, Tag) ->
+    wait_slot(Db, Deadline, Tag, 2).
+
+wait_slot(Db, Deadline, Tag, Pause) ->
+    case gen_server:call(?MODULE, {acquire, Db, Tag, self()}, infinity) of
         {ok, _} = Ok -> Ok;
         busy ->
             case left(Deadline) of
                 L when L =< 0 -> {error, timeout};
-                L -> timer:sleep(min(Pause, L)), acquire(Db, Deadline, min(Pause * 2, 50))
+                L -> timer:sleep(min(Pause, L)), wait_slot(Db, Deadline, Tag, min(Pause * 2, 50))
             end
     end.
+
+%% @doc Kill the running jobs of a design: it was deactivated, and none
+%% of its guest code may run after that.
+-spec kill(binary(), term()) -> ok.
+kill(Db, Tag) ->
+    gen_server:call(?MODULE, {kill, Db, Tag}, infinity).
 
 left(infinity) -> 50;
 left(Deadline) -> Deadline - erlang:monotonic_time(millisecond).
@@ -91,7 +102,11 @@ init([]) ->
 
 %% slots: Slot => #{db, caller, cmon, job, jmon, release => [From], caller_down}
 %% mons: MonitorRef => {caller | job, Slot}
-handle_call({acquire, Db, Pid}, _From,
+handle_call({kill, Db, Tag}, _From, #{slots := Slots} = S) ->
+    [exit(J, kill) || #{db := D, tag := T, job := J} <- maps:values(Slots),
+                      D =:= Db, T =:= Tag, J =/= none],
+    {reply, ok, S};
+handle_call({acquire, Db, Tag, Pid}, _From,
             #{node_max := NodeMax, db_max := DbMax, used := Used, dbs := Dbs} = S) ->
     InDb = maps:get(Db, Dbs, 0),
     case Used < NodeMax andalso InDb < DbMax of
@@ -100,8 +115,8 @@ handle_call({acquire, Db, Pid}, _From,
             CMon = erlang:monitor(process, Pid),
             #{slots := Slots, mons := Mons, peak_used := Peak} = S,
             {reply, {ok, Slot},
-             S#{slots := Slots#{Slot => #{db => Db, caller => Pid, cmon => CMon, job => none,
-                                         release => [], caller_down => false}},
+             S#{slots := Slots#{Slot => #{db => Db, tag => Tag, caller => Pid, cmon => CMon,
+                                         job => none, release => [], caller_down => false}},
                 mons := Mons#{CMon => {caller, Slot}}, used := Used + 1,
                 dbs := Dbs#{Db => InDb + 1}, peak_used := max(Peak, Used + 1)}};
         false ->

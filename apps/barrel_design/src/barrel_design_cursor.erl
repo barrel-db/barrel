@@ -5,8 +5,8 @@
 %% them all before it closes its store.
 -module(barrel_design_cursor).
 
--export([new_table/0, insert/6, lookup/1, release/1, release_db/1, expire/2, evict/2,
-         modules/1]).
+-export([new_table/0, insert/6, lookup/1, release/1, release_db/1, release_views/2, expire/2,
+         evict/2, modules/1]).
 
 -define(T, barrel_design_cursors).
 
@@ -54,6 +54,14 @@ release(Id) ->
 -spec release_db(binary()) -> ok.
 release_db(Db) ->
     [release(Id) || Id <- ets:select(?T, [{{'$1', Db, '_', '_', '_', '_', '_', '_'}, [], ['$1']}])],
+    ok.
+
+%% @doc Release the cursors of some views: their design is gone.
+-spec release_views(binary(), [binary()]) -> ok.
+release_views(Db, Vids) ->
+    [release(Id) || {Id, Vid} <- ets:select(?T, [{{'$1', Db, '_', '$2', '_', '_', '_', '_'}, [],
+                                                  [{{'$1', '$2'}}]}]),
+                    lists:member(Vid, Vids)],
     ok.
 
 %% @doc Release the database's cursors unused for `Ttl' milliseconds.

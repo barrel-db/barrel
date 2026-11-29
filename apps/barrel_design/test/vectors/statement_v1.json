@@ -1,0 +1,100 @@
+{
+  "format": "barrel_design/statement/v1",
+  "key": {
+    "private_key": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "rfc8032": "test 1"
+  },
+  "publish": {
+    "document": {
+      "action": "publish",
+      "db": "invoices",
+      "format": 1,
+      "id": "barrel_design:receivables:2:publish:bdeb8415d988ff05953f270fa6f2e3aadfb05631978beab65dd42ffe56ae043c",
+      "key_id": "rfc8032-test-1",
+      "manifest": "f21af8443c2df66b67a0133878bb1463f25d7568d01d71a890dfd7052c4223cb",
+      "manifest_body": {
+        "name": "receivables",
+        "version": 2,
+        "views": {
+          "open_by_customer": {
+            "build": "eager",
+            "key": {
+              "category": false,
+              "type": "text"
+            },
+            "limits": {
+              "fuel": 50000,
+              "max_depth": 64,
+              "max_field_bytes": 4096,
+              "max_heap_words": 262144,
+              "max_host_calls": 256,
+              "max_key_bytes": 512,
+              "max_memory_pages": 1,
+              "max_reduce_bytes": 16384,
+              "max_reduce_values": 64,
+              "max_rows": 16,
+              "max_value_bytes": 256,
+              "read_timeout_ms": 5000,
+              "timeout_ms": 1000
+            },
+            "map": {
+              "abi": 1,
+              "export": "map",
+              "fields": [
+                {
+                  "path": [
+                    "customer"
+                  ],
+                  "type": "text"
+                },
+                {
+                  "path": [
+                    "line_cents"
+                  ],
+                  "type": "array:i64"
+                }
+              ],
+              "module": "2827de6d643632404d457617b48bd44662c5bbb4dceb6f7a8d422dc3c2cb4a75"
+            },
+            "reduce": "_sum",
+            "select": "SELECT * FROM db WHERE type = 'invoice' AND status = 'open'",
+            "value": { "type": "i64" }
+          }
+        }
+      },
+      "modules": [
+        "2827de6d643632404d457617b48bd44662c5bbb4dceb6f7a8d422dc3c2cb4a75"
+      ],
+      "name": "receivables",
+      "signature": "3023c29775fb46c5840a96f48c0d7929510b56a2226b4cbf39db41ad1e45265497de5ea02d8e6f2ccb3f93993e875603ab49a0ef41895ac45ff41684e3df7503",
+      "type": "barrel_design_statement",
+      "version": 2
+    },
+    "id": "barrel_design:receivables:2:publish:bdeb8415d988ff05953f270fa6f2e3aadfb05631978beab65dd42ffe56ae043c",
+    "manifest_sha256": "f21af8443c2df66b67a0133878bb1463f25d7568d01d71a890dfd7052c4223cb",
+    "payload": "a862646268696e766f6963657363637478781a62617272656c5f64657369676e2f73746174656d656e742f7631646e616d656b72656365697661626c657366616374696f6e677075626c697368666b65795f69646e726663383033322d746573742d31676d6f64756c65738158202827de6d643632404d457617b48bd44662c5bbb4dceb6f7a8d422dc3c2cb4a756776657273696f6e02686d616e69666573745820f21af8443c2df66b67a0133878bb1463f25d7568d01d71a890dfd7052c4223cb",
+    "payload_sha256": "bdeb8415d988ff05953f270fa6f2e3aadfb05631978beab65dd42ffe56ae043c",
+    "signature": "3023c29775fb46c5840a96f48c0d7929510b56a2226b4cbf39db41ad1e45265497de5ea02d8e6f2ccb3f93993e875603ab49a0ef41895ac45ff41684e3df7503"
+  },
+  "withdraw": {
+    "document": {
+      "action": "withdraw",
+      "db": "invoices",
+      "format": 1,
+      "id": "barrel_design:receivables:2:withdraw:1372e1e6fe856e6168e0da47e47d2832639e7df25e83f517ec430c8f07b87b3c",
+      "key_id": "rfc8032-test-1",
+      "manifest": null,
+      "modules": [],
+      "name": "receivables",
+      "signature": "c6d0e9c16f58bccf0d4bc07af855a0adab5ce7ff05c28a9462be7c1137b67fb836346ab6466c0022892c7dd7fc51c494e98539706c9b0664eaf90ec4f88a160f",
+      "type": "barrel_design_statement",
+      "version": 2
+    },
+    "id": "barrel_design:receivables:2:withdraw:1372e1e6fe856e6168e0da47e47d2832639e7df25e83f517ec430c8f07b87b3c",
+    "payload": "a862646268696e766f6963657363637478781a62617272656c5f64657369676e2f73746174656d656e742f7631646e616d656b72656365697661626c657366616374696f6e687769746864726177666b65795f69646e726663383033322d746573742d31676d6f64756c6573806776657273696f6e02686d616e6966657374f6",
+    "payload_sha256": "1372e1e6fe856e6168e0da47e47d2832639e7df25e83f517ec430c8f07b87b3c",
+    "signature": "c6d0e9c16f58bccf0d4bc07af855a0adab5ce7ff05c28a9462be7c1137b67fb836346ab6466c0022892c7dd7fc51c494e98539706c9b0664eaf90ec4f88a160f"
+  }
+}
+

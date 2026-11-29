@@ -35,9 +35,9 @@ init_per_testcase(_Case, Config) ->
 
 end_per_testcase(_Case, _Config) ->
     _ = meck:unload(),
-    {ok, _} = application:ensure_all_started(barrel_design),
     [begin _ = barrel_design:uninstall(Db, <<"st">>), barrel_docdb:delete_db(Db) end
      || Db <- barrel_docdb:list_dbs(), Db =/= <<"_barrel_system">>],
+    {ok, _} = application:ensure_all_started(barrel_design),
     ok.
 
 design() ->
@@ -224,9 +224,12 @@ registry_restart(Config) ->
     ok = with_view(<<"steady">>, 4),
     Holder = whereis(barrel_design_reservation),
     exit(whereis(barrel_docdb_paths), kill),
+    %% the holder's new process, once its reservation holds again
+    Root = ?config(root, Config),
     ok = wait_until(fun() ->
         H = whereis(barrel_design_reservation),
-        is_pid(H) andalso H =/= Holder
+        is_pid(H) andalso H =/= Holder andalso
+            lists:member(Root, maps:get(reserved, barrel_docdb_paths:info()))
     end, 10000),
     {error, {reserved_path, _}} =
         barrel_docdb:create_db(<<"x">>, #{data_dir => ?config(root, Config)}),
