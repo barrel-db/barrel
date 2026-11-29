@@ -5,12 +5,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Changed
-- Requires barrel_docdb 3.4.
+## [1.16.0] - 2026-11-29
 
 ### Added
-- `query_fold/5` callbacks can stop with `stop_before` when they did not use the row they were given, and a fold over a registered source returns `timeout` with a continuation when it reaches its deadline.
-- `query/3`, `query_fold/5` and `explain_query/3` run BQL over sources registered by other applications, so the HTTP and MCP query routes reach them too. A federated context query refuses them.
+- Queries read registered BQL sources, such as barrel_design views. Federated context queries refuse them.
+- `query_fold/5` returns a continuation at its deadline, and its callback can stop with `stop_before`.
+
+### Changed
+- Requires barrel_docdb 3.4.
 
 ## [1.15.0] - 2026-11-16
 

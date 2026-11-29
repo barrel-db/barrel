@@ -5,13 +5,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-11-29
+
 ### Added
-- Design routes under `/db/:db/_design`: install, publish, read and manage barrel_design designs and query their views, when barrel_design is in the release (a new `design_server` build profile); 501 otherwise. Installing Wasm is reserved to global principals by default, management needs `admin` and authentication, and install bodies are capped before they are read. A view read whose `wait_for` runs out, and a refresh that times out, answer 503 `timeout` with the checkpoint reached, `building`, or no `reached` when the view's worker did not answer; a worker too busy to answer no longer turns into a 400.
+- Design routes under `/db/:db/_design`, in the new `design_server` build (OTP 29). Other builds, including the official image, answer 501.
 
 ### Changed
 - Requires barrel 1.16 and barrel_docdb 3.4.
-- barrel_design's catalog can no longer be written through the replication wire by anyone, and its publication records need `admin` from a capability token, over REST, the replication wire, `_bulk_docs` and MCP alike.
-- A query without `deadline_ms` no longer runs without limit when it reads a registered source such as a view: the source's own read timeout applies. A deadline reported in-band, and a stop at `max_rows`, now come with a continuation that resumes at the first row not sent.
+- barrel_design's records are protected on every write path; managing designs needs `admin`.
+- A query over a registered source defaults to the source's read timeout and returns a continuation when it stops early.
 
 ## [1.16.1] - 2026-11-16
 
