@@ -53,19 +53,39 @@ init({Db, Mode}) ->
     {ok, #{db => Db, mode => Mode, phase => waiting, views => #{}, designs => #{},
            store => undefined, instance => undefined, db_mon => undefined,
            backoff => 50, report => #{}, doc_seq => first, att_seq => first,
-           reconciled_at => 0}, {continue, open}}.
+           reconciled_at => 0, restarts => #{}, open_timer => undefined,
+           waiting_since => now_ms(), idle_since => undefined}, {continue, open}}.
 
 handle_continue(open, S) ->
     open(S).
 
-%% Poll until the database is open, then bind to it.
-open(#{db := Db, backoff := Backoff} = S) ->
+%% Poll until the database is open, then bind to it. A process left
+%% waiting longer than `detach_ms' stops; discovery starts a new one
+%% once the database is open with designs.
+open(#{db := Db, waiting_since := Since} = S) ->
     case {barrel_docdb:db_pid(Db), barrel_docdb:db_instance_id(Db)} of
         {{ok, Pid}, {ok, Inst}} -> bind(Pid, Inst, S);
         _ ->
-            erlang:send_after(Backoff, self(), open),
-            {noreply, S#{backoff := min(Backoff * 2, 1000)}}
+            case now_ms() - Since >= detach_ms() of
+                true -> {stop, normal, S};
+                false -> {noreply, retry_open(S)}
+            end
     end.
+
+%% The one reconnect timer: a new one replaces the pending one, and a
+%% message from a replaced timer is ignored.
+schedule_open(Delay, #{open_timer := Timer} = S) ->
+    _ = case Timer of
+        {_, TRef} -> erlang:cancel_timer(TRef);
+        undefined -> ok
+    end,
+    Tag = make_ref(),
+    S#{open_timer := {Tag, erlang:send_after(Delay, self(), {open, Tag})}}.
+
+retry_open(#{backoff := Backoff} = S) ->
+    schedule_open(Backoff, S#{backoff := min(Backoff * 2, 1000)}).
+
+detach_ms() -> app_env(detach_ms, 30000).
 
 bind(Pid, Inst, #{db := Db, mode := Mode} = S) ->
     case barrel_design_catalog:designs(Db) of
@@ -82,8 +102,7 @@ bind(Pid, Inst, #{db := Db, mode := Mode} = S) ->
         {ok, Designs} ->
             bind_store(Pid, Inst, Designs, S);
         {error, _} ->
-            erlang:send_after(50, self(), open),
-            {noreply, S}
+            {noreply, schedule_open(50, S)}
     end.
 
 bind_store(Pid, Inst, Designs, S) ->
@@ -94,9 +113,7 @@ bind_store(Pid, Inst, Designs, S) ->
             bind_reserved(Pid, Inst, Designs, S);
         false ->
             logger:notice("barrel_design: ~s waits for its data_dir reservation", [maps:get(db, S)]),
-            Backoff = maps:get(backoff, S),
-            erlang:send_after(Backoff, self(), open),
-            {noreply, S#{backoff := min(Backoff * 2, 1000)}}
+            {noreply, retry_open(S)}
     end.
 
 bind_reserved(Pid, Inst, Designs, #{db := Db} = S) ->
@@ -107,7 +124,7 @@ bind_reserved(Pid, Inst, Designs, #{db := Db} = S) ->
         {ok, Store} ->
             S1 = S#{phase := open, store := Store, instance := Inst, designs := Designs,
                     db_mon := erlang:monitor(process, Pid), backoff := 50,
-                    mode := restore},
+                    mode := restore, restarts := #{}, idle_since := undefined},
             S2 = maps:fold(fun(_Name, Design, Acc) -> start_design(Design, Acc) end,
                            S1, Designs),
             %% a decision written before a crash is finished from what the
@@ -120,9 +137,7 @@ bind_reserved(Pid, Inst, Designs, #{db := Db} = S) ->
         {error, Reason} ->
             %% the store may still be closing after a restart
             logger:notice("barrel_design: ~s store not open yet: ~p", [Db, Reason]),
-            Backoff = maps:get(backoff, S),
-            erlang:send_after(Backoff, self(), open),
-            {noreply, S#{backoff := min(Backoff * 2, 1000)}}
+            {noreply, retry_open(S)}
     end.
 
 %% A call while waiting binds at once when the database is open again,
@@ -194,14 +209,15 @@ handle_cast(_Msg, S) ->
 
 handle_info(statement_poll, #{phase := open} = S) ->
     erlang:send_after(poll_ms(), self(), statement_poll),
-    case statements_moved(S) of
+    S2 = case statements_moved(S) of
         {true, S1} ->
-            S2 = do_reconcile(S1),
-            publish(S2),
-            {noreply, S2};
+            S1a = do_reconcile(S1),
+            publish(S1a),
+            S1a;
         {false, S1} ->
-            {noreply, S1}
-    end;
+            S1
+    end,
+    idle_check(S2);
 handle_info(statement_poll, S) ->
     {noreply, S};
 handle_info(sweep_cursors, #{db := Db} = S) ->
@@ -209,9 +225,9 @@ handle_info(sweep_cursors, #{db := Db} = S) ->
     ok = barrel_design_cursor:expire(Db, Ttl),
     erlang:send_after(max(1000, Ttl div 4), self(), sweep_cursors),
     {noreply, S};
-handle_info(open, #{phase := waiting} = S) ->
-    open(S);
-handle_info(open, S) ->
+handle_info({open, Tag}, #{phase := waiting, open_timer := {Tag, _}} = S) ->
+    open(S#{open_timer := undefined});
+handle_info({open, _}, S) ->
     {noreply, S};
 handle_info({'DOWN', Mon, process, _, _}, #{db_mon := Mon} = S) ->
     {noreply, unbind(S)};
@@ -222,23 +238,36 @@ handle_info({'EXIT', Pid, Reason}, #{views := Views} = S) ->
                 {shutdown, {instance_changed, _}} -> {noreply, unbind(S)};
                 {shutdown, {db_unavailable, _}} -> {noreply, unbind(S)};
                 _ ->
-                    %% restart it; it resumes from its checkpoint
+                    %% restart it later; it resumes from its checkpoint.
+                    %% Readers stop seeing it now, and only this restart
+                    %% (not an older one) may start it again.
                     logger:warning("barrel_design: indexer ~p exited: ~p", [Key, Reason]),
-                    erlang:send_after(1000, self(), {restart, Key}),
-                    {noreply, S#{views := maps:remove(Key, Views)}}
+                    Ref = make_ref(),
+                    erlang:send_after(app_env(view_restart_ms, 1000), self(), {restart, Key, Ref}),
+                    #{restarts := Restarts} = S,
+                    S1 = S#{views := maps:remove(Key, Views), restarts := Restarts#{Key => Ref}},
+                    publish(S1),
+                    {noreply, S1}
             end;
         [] ->
             {noreply, S}
     end;
-handle_info({restart, {Name, _} = Key}, #{phase := open, designs := Designs} = S) ->
-    case maps:find(Name, Designs) of
-        {ok, #{views := Vs, version := Ver}} ->
-            {_, VName} = Key,
-            case maps:find(VName, Vs) of
-                {ok, Def} -> S1 = start_view(Name, VName, Def, Ver, S), publish(S1), {noreply, S1};
-                error -> {noreply, S}
+handle_info({restart, {Name, VName} = Key, Ref},
+            #{phase := open, designs := Designs, restarts := Restarts} = S) ->
+    case maps:find(Key, Restarts) of
+        {ok, Ref} ->
+            S0 = S#{restarts := maps:remove(Key, Restarts)},
+            case Designs of
+                #{Name := #{views := #{VName := Def}, version := Ver}} ->
+                    S1 = start_view(Name, VName, Def, Ver, S0),
+                    publish(S1),
+                    {noreply, S1};
+                _ ->
+                    {noreply, S0}
             end;
-        error -> {noreply, S}
+        _ ->
+            %% scheduled before a rebind, a replacement or a removal
+            {noreply, S}
     end;
 handle_info(_Info, S) ->
     {noreply, S}.
@@ -255,17 +284,36 @@ unbind(#{db := Db, views := Views, store := Store, db_mon := Mon} = S) ->
     _ = Mon =/= undefined andalso erlang:demonitor(Mon, [flush]),
     _ = Store =/= undefined andalso barrel_design_store:close(Store),
     ets:delete(?TABLE, Db),
-    erlang:send_after(50, self(), open),
-    S#{phase := waiting, views := #{}, store := undefined, instance := undefined,
-       db_mon := undefined}.
+    schedule_open(50, S#{phase := waiting, views := #{}, store := undefined,
+                         instance := undefined, db_mon := undefined, restarts := #{},
+                         waiting_since := now_ms()}).
 
+%% Returns once the process is gone, killed if it does not stop in 5 s.
 stop_pid(Pid) ->
     unlink(Pid),
     Ref = erlang:monitor(process, Pid),
     exit(Pid, shutdown),
     receive {'DOWN', Ref, process, Pid, _} -> ok
-    after 5000 -> exit(Pid, kill)
+    after 5000 ->
+        exit(Pid, kill),
+        receive {'DOWN', Ref, process, Pid, _} -> ok end
     end.
+
+%% An open process with nothing to follow (no design, no statement)
+%% stops after `detach_ms'; discovery starts a new one if needed.
+idle_check(#{designs := Designs, report := Report} = S)
+        when map_size(Designs) =:= 0, map_size(Report) =:= 0 ->
+    Now = now_ms(),
+    case maps:get(idle_since, S) of
+        undefined -> {noreply, S#{idle_since := Now}};
+        Since ->
+            case Now - Since >= detach_ms() of
+                true -> {stop, normal, S};
+                false -> {noreply, S}
+            end
+    end;
+idle_check(S) ->
+    {noreply, S#{idle_since := undefined}}.
 
 %%====================================================================
 %% Publication
@@ -485,12 +533,14 @@ sweep_orphans(#{store := Store, views := Views}) ->
         end
     end, barrel_design_index:persisted_states(Store)).
 
-drop_state(Store, Vid, State) ->
-    Gens = [G || #{gen := G} <- [maps:get(current, State, undefined),
-                                 maps:get(building, State, undefined)]],
-    [ok = barrel_design_store:delete_range(Store, L, U)
-     || G <- Gens, {L, U} <- barrel_design_index:generation_ranges(Vid, G)],
-    ok = barrel_design_store:write(Store, [{delete, barrel_design_index:state_key(Vid)}]).
+drop_state(Store, Vid, _State) ->
+    retire_view(Store, Vid).
+
+%% Every generation of the view and its state, in one batch.
+retire_view(Store, Vid) ->
+    ok = barrel_design_store:write(Store,
+        [{delete_range, L, U} || {L, U} <- barrel_design_index:view_ranges(Vid)]
+        ++ [{delete, barrel_design_index:state_key(Vid)}]).
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
@@ -531,11 +581,21 @@ reply(#{name := Name, version := Ver, views := Vs}, Outcome, #{views := Views}) 
     #{name => Name, version => Ver, outcome => Outcome,
       views => maps:map(fun(V, Def) ->
           Status = case maps:find({Name, V}, Views) of
-              {ok, #{pid := Pid}} -> maps:with([generation, status, rebuilding, stalled], barrel_design_view:status(Pid));
+              {ok, #{pid := Pid}} -> view_status(Pid);
               error -> #{}
           end,
           Status#{signature => binary:encode_hex(barrel_design_manifest:signature(Def), lowercase)}
       end, Vs)}.
+
+%% A busy indexer leaves its part of the answer empty.
+view_status(Pid) ->
+    try barrel_design_view:status(Pid, call_timeout()) of
+        St -> maps:with([generation, status, rebuilding, stalled], St)
+    catch
+        exit:_ -> #{}
+    end.
+
+call_timeout() -> app_env(view_call_timeout_ms, 30000).
 
 %% Every referenced module must come with its bytes or already be
 %% stored, and pass admission for every view that uses it.
@@ -593,11 +653,24 @@ gc_modules(#{db := Db, designs := Designs, views := Views, store := Store}) ->
 start_design(#{name := Name, version := Ver, views := Vs}, S) ->
     maps:fold(fun(V, Def, Acc) -> start_view(Name, V, Def, Ver, Acc) end, S, Vs).
 
-start_view(Name, V, Def, Ver, #{db := Db, store := Store, instance := Inst, views := Views} = S) ->
-    {ok, Pid} = barrel_design_view:start_link(
-        #{db => Db, store => Store, design => Name, view => V, instance => Inst,
-          def => Def, signature => barrel_design_manifest:signature(Def), version => Ver}),
-    S#{views := Views#{{Name, V} => #{pid => Pid, vid => barrel_design_index:view_id(Name, V)}}}.
+%% A view with a live indexer keeps it: there is one writer per view. A
+%% pending restart of the view is dropped either way.
+start_view(Name, V, Def, Ver, #{db := Db, store := Store, instance := Inst, views := Views,
+                               restarts := Restarts} = S0) ->
+    Key = {Name, V},
+    S = S0#{restarts := maps:remove(Key, Restarts)},
+    case maps:find(Key, Views) of
+        {ok, #{pid := Live}} when is_pid(Live) ->
+            case is_process_alive(Live) of
+                true -> S;
+                false -> start_view(Name, V, Def, Ver, S#{views := maps:remove(Key, Views)})
+            end;
+        _ ->
+            {ok, Pid} = barrel_design_view:start_link(
+                #{db => Db, store => Store, design => Name, view => V, instance => Inst,
+                  def => Def, signature => barrel_design_manifest:signature(Def), version => Ver}),
+            S#{views := Views#{Key => #{pid => Pid, vid => barrel_design_index:view_id(Name, V)}}}
+    end.
 
 %% Same-named views get the new definition (kept or rebuilt by their
 %% indexer); removed views stop and lose their rows; new views start.
@@ -611,9 +684,18 @@ upgrade(#{name := Name, views := OldVs}, #{views := NewVs, version := Ver}, #{vi
     maps:fold(fun(V, Def, Acc) ->
         case maps:find({Name, V}, Views) of
             {ok, #{pid := Pid}} ->
-                {ok, _} = barrel_design_view:set_definition(
-                    Pid, Def, barrel_design_manifest:signature(Def), Ver),
-                Acc;
+                try barrel_design_view:set_definition(
+                        Pid, Def, barrel_design_manifest:signature(Def), Ver, call_timeout()) of
+                    {ok, _} -> Acc
+                catch
+                    exit:_ ->
+                        %% dead, or alive and too slow to answer: a slow one
+                        %% could apply the queued change later, so it is
+                        %% stopped and gone before its replacement starts
+                        stop_pid(Pid),
+                        #{views := Vs} = Acc,
+                        start_view(Name, V, Def, Ver, Acc#{views := maps:remove({Name, V}, Vs)})
+                end;
             error ->
                 start_view(Name, V, Def, Ver, Acc)
         end
@@ -622,19 +704,16 @@ upgrade(#{name := Name, views := OldVs}, #{views := NewVs, version := Ver}, #{vi
 stop_design(#{name := Name, views := Vs}, S) ->
     maps:fold(fun(V, _Def, Acc) -> drop_view(Name, V, Acc) end, S, Vs).
 
-drop_view(Name, V, #{views := Views, store := Store} = S) ->
-    case maps:take({Name, V}, Views) of
-        {#{pid := Pid, vid := Vid}, Rest} ->
-            stop_pid(Pid),
-            {ok, State} = barrel_design_index:read_state(Store, Vid),
-            Gens = [G || #{gen := G} <- [maps:get(current, State), maps:get(building, State)]],
-            [ok = barrel_design_store:delete_range(Store, L, U)
-             || G <- Gens, {L, U} <- barrel_design_index:generation_ranges(Vid, G)],
-            ok = barrel_design_store:write(Store, [{delete, barrel_design_index:state_key(Vid)}]),
-            S#{views := Rest};
-        error ->
-            S
-    end.
+%% The view's storage goes whether or not an indexer runs (one may be
+%% dead with its restart pending), and that restart is dropped.
+drop_view(Name, V, #{views := Views, store := Store, restarts := Restarts} = S) ->
+    Key = {Name, V},
+    S1 = case maps:take(Key, Views) of
+        {#{pid := Pid}, Rest} -> stop_pid(Pid), S#{views := Rest};
+        error -> S
+    end,
+    ok = retire_view(Store, barrel_design_index:view_id(Name, V)),
+    S1#{restarts := maps:remove(Key, Restarts)}.
 
 %% Readers find the store and the indexers here without a call.
 publish(#{db := Db, store := Store, instance := Inst, views := Views, designs := Designs}) ->

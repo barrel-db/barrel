@@ -22,7 +22,8 @@
 -module(barrel_design_view).
 -behaviour(gen_server).
 
--export([start_link/1, wait_for/3, refresh/2, rebuild/1, set_definition/4, status/1, start/1]).
+-export([start_link/1, wait_for/3, refresh/2, rebuild/1, set_definition/4, set_definition/5,
+         status/1, status/2, start/1]).
 -export([init/1, handle_continue/2, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -52,11 +53,19 @@ rebuild(Pid) ->
 
 -spec set_definition(pid(), map(), binary(), pos_integer()) -> {ok, map()}.
 set_definition(Pid, Def, Sig, Version) ->
-    gen_server:call(Pid, {set_definition, Def, Sig, Version}, 30000).
+    set_definition(Pid, Def, Sig, Version, 30000).
+
+-spec set_definition(pid(), map(), binary(), pos_integer(), timeout()) -> {ok, map()}.
+set_definition(Pid, Def, Sig, Version, Timeout) ->
+    gen_server:call(Pid, {set_definition, Def, Sig, Version}, Timeout).
 
 -spec status(pid()) -> map().
 status(Pid) ->
-    gen_server:call(Pid, status, 30000).
+    status(Pid, 30000).
+
+-spec status(pid(), timeout()) -> map().
+status(Pid, Timeout) ->
+    gen_server:call(Pid, status, Timeout).
 
 %% @doc Start building a view that has never been built (`build =>
 %% on_first_read'); a view already started ignores it.

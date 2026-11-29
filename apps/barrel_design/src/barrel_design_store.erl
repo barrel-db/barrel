@@ -113,13 +113,17 @@ close(#{ref := Ref}) ->
     _ = rocksdb:close(Ref),
     ok.
 
--spec write(store(), [{put, binary(), binary()} | {delete, binary()}]) -> ok | {error, term()}.
+%% One atomic batch; `{delete_range, L, U}' deletes the keys from L
+%% (included) to U (excluded).
+-spec write(store(), [{put, binary(), binary()} | {delete, binary()}
+                      | {delete_range, binary(), binary()}]) -> ok | {error, term()}.
 write(_Store, []) -> ok;
 write(#{ref := Ref}, Ops) ->
     {ok, Batch} = rocksdb:batch(),
     try
         lists:foreach(fun({put, K, V}) -> ok = rocksdb:batch_put(Batch, K, V);
-                         ({delete, K}) -> ok = rocksdb:batch_delete(Batch, K)
+                         ({delete, K}) -> ok = rocksdb:batch_delete(Batch, K);
+                         ({delete_range, L, U}) -> ok = rocksdb:batch_delete_range(Batch, L, U)
                       end, Ops),
         rocksdb:write_batch(Ref, Batch, [{sync, false}])
     after
