@@ -356,19 +356,15 @@ zig_design(Version, Limits) ->
          key => [#{type => text, category => true}, #{type => text}],
          value => #{type => i64}, reduce => '_sum', limits => Limits}}), #{D => Wasm}}.
 
-%% Calls of the generation whose limits carry Fuel time out on invoice 1.
-timeout_for_fuel(Fuels) ->
-    ok = meck:new(barrel_design_guest, [passthrough]),
-    ok = meck:expect(barrel_design_guest, run, fun(H, Spec, Docs, Opts) ->
-        Results = meck:passthrough([H, Spec, Docs, Opts]),
-        case lists:member(maps:get(fuel, maps:get(limits, Spec)), Fuels) of
-            true ->
-                [case Doc of #{<<"id">> := <<"1">>} -> {error, timeout}; _ -> R end
-                 || {Doc, R} <- lists:zip(Docs, Results)];
-            false ->
-                Results
-        end
-    end).
+%% A view whose guest times out on invoice 1 and maps every other
+%% document; the fuel gives each version its own signature.
+spin_design(Version, Fuel) ->
+    Wat = guest("spin_on_one.wat"),
+    {ok, D, _} = barrel_design:module({wat, Wat}),
+    {barrel_design_test_util:design(<<"ar">>, Version, #{<<"open">> => #{
+         select => ?SELECT, map => #{module => D, fields => [{[<<"id">>], text}]},
+         key => #{type => text}, value => #{type => i64},
+         limits => #{fuel => Fuel, timeout_ms => 1}}}), #{D => {wat, Wat}}}.
 
 stalled_at_least(Db, N) ->
     barrel_design_test_util:wait_until(fun() ->
@@ -378,33 +374,28 @@ stalled_at_least(Db, N) ->
         end
     end, 20000).
 
-%% v1 times out on invoice 1, so its current generation is held. v2,
-%% whose map succeeds there, builds beside it and takes over, with no
-%% document change and no restart.
+%% v1's guest times out on invoice 1, so its current generation is
+%% held. v2, whose map succeeds there, builds beside it and takes over,
+%% with no document change and no restart.
 corrected_version_replaces_stalled(Config) ->
     Db = ?config(db, Config),
-    ok = timeout_for_fuel([1000000]),
-    try
-        {D1, M1} = zig_design(1, #{fuel => 1000000}),
-        {ok, _} = barrel_design:install(Db, D1, M1),
-        ok = wait_caught_up(Db, ?V),
-        {ok, _} = barrel_docdb:put_doc(Db, inv(1)),
-        ok = stalled_at_least(Db, 2),
-        {D2, M2} = zig_design(2, #{fuel => 2000000}),
-        {ok, _} = barrel_design:install(Db, D2, M2),
-        {ok, #{last_seq := Seq} = Target} = barrel_docdb:db_observed_version(Db),
-        {ok, Rows, _} = barrel_design:query(Db, ?V, #{freshness => {wait_for, Target},
-                                                      timeout_ms => 15000, reduce => false}),
-        ?assert(lists:any(fun(#{id := Id}) -> Id =:= <<"1">> end, Rows)),
-        {ok, St} = barrel_design:status(Db, ?V),
-        #{version := 2, signature := Sig, checkpoint := #{last_seq := Cp}} = St,
-        ?assertEqual(binary:encode_hex(barrel_design_manifest:signature(
-                         normalized_view(D2, <<"open">>)), lowercase), Sig),
-        ?assert(Cp >= Seq),
-        ?assertNot(maps:is_key(stalled, St))
-    after
-        meck:unload(barrel_design_guest)
-    end.
+    {D1, M1} = spin_design(1, 10000000),
+    {ok, _} = barrel_design:install(Db, D1, M1),
+    ok = wait_caught_up(Db, ?V),
+    {ok, _} = barrel_docdb:put_doc(Db, inv(1)),
+    ok = stalled_at_least(Db, 2),
+    {D2, M2} = zig_design(2, #{}),
+    {ok, _} = barrel_design:install(Db, D2, M2),
+    {ok, #{last_seq := Seq} = Target} = barrel_docdb:db_observed_version(Db),
+    {ok, Rows, _} = barrel_design:query(Db, ?V, #{freshness => {wait_for, Target},
+                                                  timeout_ms => 60000, reduce => false}),
+    ?assert(lists:any(fun(#{id := Id}) -> Id =:= <<"1">> end, Rows)),
+    {ok, St} = barrel_design:status(Db, ?V),
+    #{version := 2, signature := Sig, checkpoint := #{last_seq := Cp}} = St,
+    ?assertEqual(binary:encode_hex(barrel_design_manifest:signature(
+                     normalized_view(D2, <<"open">>)), lowercase), Sig),
+    ?assert(Cp >= Seq),
+    ?assertNot(maps:is_key(stalled, St)).
 
 %% The same with a real guest that never returns, replaced by a native
 %% map.
@@ -434,37 +425,32 @@ stalled_loop_replaced(Config) ->
 %% moment before its first could have happened.
 two_failing_generations_back_off(Config) ->
     Db = ?config(db, Config),
-    ok = timeout_for_fuel([1000000, 2000000]),
-    try
-        {D1, M1} = zig_design(1, #{fuel => 1000000}),
-        {ok, _} = barrel_design:install(Db, D1, M1),
-        ok = wait_caught_up(Db, ?V),
-        T0 = erlang:monotonic_time(millisecond),
-        {ok, _} = barrel_docdb:put_doc(Db, inv(1)),
-        ok = stalled_at_least(Db, 1),
-        T1 = erlang:monotonic_time(millisecond),
-        {D2, M2} = zig_design(2, #{fuel => 2000000}),
-        {ok, _} = barrel_design:install(Db, D2, M2),
-        ok = barrel_design_test_util:wait_until(fun() ->
-            case barrel_design:status(Db, ?V) of
-                {ok, #{stalled := #{attempts := A}}} -> A >= 4;
-                _ -> false
-            end
-        end, 20000),
-        ?assert(erlang:monotonic_time(millisecond) - T0 >= 700),
-        ok = barrel_design_test_util:wait_until(fun() ->
-            case barrel_design:status(Db, ?V) of
-                {ok, #{rebuilding := #{stalled := #{attempts := A}}}} -> A >= 4;
-                _ -> false
-            end
-        end, 20000),
-        ?assert(erlang:monotonic_time(millisecond) - T1 >= 700),
-        {ok, #{stalled := #{attempts := Ac}, rebuilding := #{stalled := #{attempts := Ab}}}} =
-            barrel_design:status(Db, ?V),
-        ?assert(Ac >= 4 andalso Ab >= 4)
-    after
-        meck:unload(barrel_design_guest)
-    end.
+    {D1, M1} = spin_design(1, 10000000),
+    {ok, _} = barrel_design:install(Db, D1, M1),
+    ok = wait_caught_up(Db, ?V),
+    T0 = erlang:monotonic_time(millisecond),
+    {ok, _} = barrel_docdb:put_doc(Db, inv(1)),
+    ok = stalled_at_least(Db, 1),
+    T1 = erlang:monotonic_time(millisecond),
+    {D2, M2} = spin_design(2, 9999999),
+    {ok, _} = barrel_design:install(Db, D2, M2),
+    ok = barrel_design_test_util:wait_until(fun() ->
+        case barrel_design:status(Db, ?V) of
+            {ok, #{stalled := #{attempts := A}}} -> A >= 4;
+            _ -> false
+        end
+    end, 20000),
+    ?assert(erlang:monotonic_time(millisecond) - T0 >= 700),
+    ok = barrel_design_test_util:wait_until(fun() ->
+        case barrel_design:status(Db, ?V) of
+            {ok, #{rebuilding := #{stalled := #{attempts := A}}}} -> A >= 4;
+            _ -> false
+        end
+    end, 20000),
+    ?assert(erlang:monotonic_time(millisecond) - T1 >= 700),
+    {ok, #{stalled := #{attempts := Ac}, rebuilding := #{stalled := #{attempts := Ab}}}} =
+        barrel_design:status(Db, ?V),
+    ?assert(Ac >= 4 andalso Ab >= 4).
 
 caption_edit_reuses_index(Config) ->
     Db = ?config(db, Config),

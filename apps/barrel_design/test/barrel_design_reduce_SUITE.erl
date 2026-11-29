@@ -170,7 +170,9 @@ large_group_bounded(Config) ->
     ok = seed(Db, Docs),
     ok = install(Config, 1, (native_view(Config, <<"reduce">>))#{limits => #{max_reduce_values => 4}}),
     Calls0 = guest_calls(),
-    {ok, [#{key := null, value := Total}], _} = barrel_design:query(Db, ?V, #{max_scan => 100000}),
+    %% the bounds are checked, not the speed: a deadline any node meets
+    {ok, [#{key := null, value := Total}], _} =
+        barrel_design:query(Db, ?V, #{max_scan => 100000, timeout_ms => 120000}),
     ?assertEqual(lists:sum([C || #{<<"cents">> := C} <- Docs]), Total),
     Calls = guest_calls() - Calls0,
     ?assert(Calls =< 2 * 10000),
