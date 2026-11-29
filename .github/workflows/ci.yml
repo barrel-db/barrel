@@ -224,6 +224,19 @@ jobs:
       - run: rebar3 as design compile
       - run: rebar3 as design eunit --app barrel_design
       - run: rebar3 as design ct --dir apps/barrel_design/test
+      # The Rust guests: the toolchain pinned in guests/rust, a fresh build
+      # that must equal the committed fixtures, and the suite against it.
+      - name: Rust guests
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          . "$HOME/.cargo/env"
+          (cd apps/barrel_design/guests/rust && rustup toolchain install)
+          make -C apps/barrel_design/test/guests rust
+          git diff --exit-code -- apps/barrel_design/test/guests/rust_open_by_customer.wasm \
+            apps/barrel_design/test/guests/rust_sum_reduce.wasm
+          BARREL_DESIGN_RUST_GUEST="$PWD/apps/barrel_design/guests/rust/target/wasm32-unknown-unknown/release" \
+            rebar3 as design ct --dir apps/barrel_design/test --suite barrel_design_rust_SUITE
       # The umbrella's xref reports the optional barrel_faiss calls, so
       # check barrel_design on its own, against its sibling sources.
       - name: Xref (isolated)

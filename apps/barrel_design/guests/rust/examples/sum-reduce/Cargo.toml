@@ -1,0 +1,13 @@
+[package]
+name = "sum-reduce"
+version = "0.1.0"
+description = "A barrel_design reducer that sums integers, in Rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+barrel-v1 = { path = "../../barrel-v1" }

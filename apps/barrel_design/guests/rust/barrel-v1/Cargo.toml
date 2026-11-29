@@ -1,0 +1,12 @@
+[package]
+name = "barrel-v1"
+version = "0.1.0"
+description = "Guest bindings for barrel_design's barrel_v1 ABI"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["panic-handler"]
+# a guest binary built from this crate traps on panic
+panic-handler = []

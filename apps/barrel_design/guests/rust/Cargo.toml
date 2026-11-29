@@ -1,0 +1,15 @@
+[workspace]
+members = ["barrel-v1", "examples/open-by-customer", "examples/sum-reduce"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

@@ -1,0 +1,10 @@
+# One fixed 64 KiB page of memory, a 16 KiB stack inside it.
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+  "-C", "link-arg=--initial-memory=65536",
+  "-C", "link-arg=--max-memory=65536",
+  "-C", "link-arg=-zstack-size=16384",
+]
