@@ -30,7 +30,7 @@
 %% `{import_not_allowed, Role, Name}'.
 -module(barrel_design_guest).
 
--export([run/4, reduce/5]).
+-export([run/4, reduce/5, bind_job/2]).
 
 -define(SLOTS, '$barrel_design_slots').
 -define(ROWS, '$barrel_design_rows').
@@ -72,11 +72,23 @@ batch(Module, #{slot := Slot} = Spec, Pending, Left, Retries, Acc) ->
                             {max_heap_size, #{size => Heap, kill => true,
                                               error_logger => false}}]),
     %% bound before it starts: the slot then lives until the job is gone
-    ok = barrel_design_slots:bind(Slot, Job),
-    Job ! {Ref, go},
-    case collect(Ref, Job, Mon, Pending, Timeout, Acc) of
+    case ?MODULE:bind_job(Slot, Job) of
+        {error, revoked} ->
+            ok = stop_job(Job, Mon),
+            lists:reverse(Acc) ++ [{error, revoked} || _ <- Pending];
+        ok ->
+            Job ! {Ref, go},
+            batch_result(collect(Ref, Job, Mon, Pending, Timeout, Slot, Acc), Module, Spec,
+                         Pending, Left, Retries)
+    end.
+
+batch_result(Collected, Module, Spec, Pending, Left, Retries) ->
+    case Collected of
         {done, Acc1} ->
             lists:reverse(Acc1);
+        {failed, I, revoked, Rest, Acc1} ->
+            %% the slot's activation is gone: nothing more runs
+            lists:reverse(Acc1) ++ [{error, revoked} || _ <- [I | Rest]];
         {failed, I, _Why, Rest, Acc1} when Left > 0 ->
             %% a timeout or a dead job may be transient: the same
             %% document again, after a short pause
@@ -87,8 +99,27 @@ batch(Module, #{slot := Slot} = Spec, Pending, Left, Retries, Acc) ->
             batch(Module, Spec, Rest, Retries, Retries, [{error, Why} | Acc1])
     end.
 
+%% The runner binds through this call, so a test can hold it between
+%% the job's spawn and its bind.
+-spec bind_job(barrel_design_slots:slot(), pid()) -> ok | {error, revoked}.
+bind_job(Slot, Job) ->
+    barrel_design_slots:bind(Slot, Job).
+
+stop_job(Job, Mon) ->
+    exit(Job, kill),
+    receive {'DOWN', Mon, process, Job, _} -> ok end.
+
+%% Why a job died: revoked when told so, or when the manager that granted
+%% its slot is gone; its own failure otherwise. A timeout is neither.
+death({shutdown, revoked}, _Slot) -> revoked;
+death(Reason, Slot) ->
+    case barrel_design_slots:granted_by_live(Slot) of
+        true -> {worker_died, died(Reason)};
+        false -> revoked
+    end.
+
 %% Wait for each pending document's result within its deadline.
-collect(Ref, Job, Mon, [], _Timeout, Acc) ->
+collect(Ref, Job, Mon, [], _Timeout, _Slot, Acc) ->
     receive
         {Ref, done} -> ok;
         {'DOWN', Mon, process, Job, _} -> ok
@@ -96,12 +127,12 @@ collect(Ref, Job, Mon, [], _Timeout, Acc) ->
     end,
     erlang:demonitor(Mon, [flush]),
     {done, Acc};
-collect(Ref, Job, Mon, [{I, _} | Rest], Timeout, Acc) ->
+collect(Ref, Job, Mon, [{I, _} | Rest], Timeout, Slot, Acc) ->
     receive
         {Ref, I, Result} ->
-            collect(Ref, Job, Mon, Rest, Timeout, [Result | Acc]);
+            collect(Ref, Job, Mon, Rest, Timeout, Slot, [Result | Acc]);
         {'DOWN', Mon, process, Job, Reason} ->
-            {failed, I, {worker_died, died(Reason)}, Rest, Acc}
+            {failed, I, death(Reason, Slot), Rest, Acc}
     after Timeout ->
         exit(Job, kill),
         receive {'DOWN', Mon, process, Job, _} -> ok end,
@@ -199,19 +230,27 @@ reduce(Module, #{limits := #{timeout_ms := T0, max_heap_words := Heap}} = Spec, 
     {Job, Mon} = spawn_opt(fun() -> reduce_job(Parent, Ref, Module, Spec, Batch, Rereduce) end,
                            [monitor, {message_queue_data, off_heap},
                             {max_heap_size, #{size => Heap, kill => true, error_logger => false}}]),
-    ok = barrel_design_slots:bind(Slot, Job),
-    Job ! {Ref, go},
-    receive
-        {Ref, result, Result} ->
-            receive {'DOWN', Mon, process, Job, _} -> ok end,
-            Result;
-        {'DOWN', Mon, process, Job, Reason} ->
-            {error, {worker_died, died(Reason)}}
-    after Timeout ->
-        exit(Job, kill),
-        receive {'DOWN', Mon, process, Job, _} -> ok end,
-        receive {Ref, result, _} -> ok after 0 -> ok end,
-        {error, timeout}
+    case ?MODULE:bind_job(Slot, Job) of
+        {error, revoked} ->
+            ok = stop_job(Job, Mon),
+            {error, revoked};
+        ok ->
+            Job ! {Ref, go},
+            receive
+                {Ref, result, Result} ->
+                    receive {'DOWN', Mon, process, Job, _} -> ok end,
+                    Result;
+                {'DOWN', Mon, process, Job, Reason} ->
+                    case death(Reason, Slot) of
+                        revoked -> {error, revoked};
+                        Why -> {error, Why}
+                    end
+            after Timeout ->
+                exit(Job, kill),
+                receive {'DOWN', Mon, process, Job, _} -> ok end,
+                receive {Ref, result, _} -> ok after 0 -> ok end,
+                {error, timeout}
+            end
     end;
 reduce(_Module, _Spec, _Batch, _Rereduce, _Opts) ->
     error(no_slot).

@@ -3,7 +3,9 @@
 
 -export([start/1, start/2, stop/0, guest/1, invoice/5, all_rows/2, all_rows/3,
          recompute/2, recompute/3, normalized_view/2, wait_until/2, wait_caught_up/2,
-         guest_calls/0, design/3]).
+         guest_calls/0, design/3, hold/2, unhold/0, hold_slots/2, release_slots/1,
+         self_publisher/0, trace_calls/3, trace_events/1, spawn_reader/4, waiting_for_slot/1,
+         start_collector/0, collected/1]).
 
 -include_lib("common_test/include/ct.hrl").
 
@@ -104,3 +106,109 @@ wait_caught_up(Db, View) ->
 
 guest_calls() ->
     maps:get(guest_calls, barrel_design_stats:get()).
+
+%% Hold guest runners at a point, telling Parent `{held, Point, Runner,
+%% Job}': `bind' after a job is bound and before it starts, `reduce'
+%% after a reducer call returned. At most N runners stop at each point;
+%% a held runner goes on when it receives `go'.
+hold(Parent, Points) ->
+    Bind = counter(maps:get(bind, Points, 0)),
+    Reduce = counter(maps:get(reduce, Points, 0)),
+    ok = meck:new(barrel_design_guest, [passthrough, no_link]),
+    ok = meck:expect(barrel_design_guest, bind_job, fun(Slot, Job) ->
+        R = meck:passthrough([Slot, Job]),
+        _ = R =:= ok andalso take(Bind) andalso wait_go(Parent, bind, Job),
+        R
+    end),
+    ok = meck:expect(barrel_design_guest, reduce, fun(M, Spec, Batch, Re, Opts) ->
+        R = meck:passthrough([M, Spec, Batch, Re, Opts]),
+        _ = take(Reduce) andalso wait_go(Parent, reduce, none),
+        R
+    end).
+
+unhold() ->
+    try meck:unload(barrel_design_guest) catch error:{not_mocked, _} -> ok end,
+    ok.
+
+counter(N) ->
+    C = atomics:new(1, []),
+    ok = atomics:put(C, 1, N),
+    C.
+
+take(C) ->
+    atomics:sub_get(C, 1, 1) >= 0.
+
+wait_go(Parent, Point, Job) ->
+    Parent ! {held, Point, self(), Job},
+    receive go -> true end.
+
+%% N processes each holding a slot (tag none) until released, each for
+%% its own database name so the per-database cap does not stop them.
+hold_slots(Prefix, N) ->
+    Parent = self(),
+    Pids = [spawn(fun() ->
+                Db = <<Prefix/binary, "_", (integer_to_binary(I))/binary>>,
+                {ok, S} = barrel_design_slots:acquire(Db, infinity),
+                Parent ! {holding, self()},
+                receive release -> barrel_design_slots:release(S) end
+            end) || I <- lists:seq(1, N)],
+    [receive {holding, P} -> ok end || P <- Pids],
+    Pids.
+
+release_slots(Pids) ->
+    [P ! release || P <- Pids],
+    ok.
+
+%% A publisher config signing with a fresh key, which the node trusts for
+%% the database it publishes from.
+self_publisher() ->
+    {_Pub, Priv} = crypto:generate_key(eddsa, ed25519),
+    #{key_id => <<"self">>, private_key => Priv, may_sign => #{all => all}}.
+
+%% Calls of one function by any process, with monotonic timestamps, until
+%% trace_events/1.
+trace_calls(MFA, MatchSpec, Flags) ->
+    Parent = self(),
+    Tracer = spawn(fun() -> collect(Parent, []) end),
+    S = trace:session_create(test_calls, Tracer, []),
+    _ = trace:function(S, MFA, MatchSpec, [global]),
+    _ = trace:process(S, all, true, [call, monotonic_timestamp | Flags]),
+    {S, Tracer}.
+
+trace_events({S, Tracer}) ->
+    _ = trace:session_destroy(S),
+    Tracer ! {done, self()},
+    receive {events, E} -> E after 5000 -> error(no_trace_events) end.
+
+collect(Parent, Acc) ->
+    receive
+        {done, Parent} -> Parent ! {events, lists:reverse(Acc)};
+        Event -> collect(Parent, [Event | Acc])
+    end.
+
+%% A process that runs M:F(A...) and sends `{read, self(), Result}' to
+%% Parent, which may be on another node.
+spawn_reader(Parent, M, F, A) ->
+    spawn(fun() -> Parent ! {read, self(), apply(M, F, A)} end).
+
+%% Whether Pid is waiting in the slot manager for capacity.
+waiting_for_slot(Pid) ->
+    case process_info(Pid, current_stacktrace) of
+        {current_stacktrace, St} -> lists:keymember(barrel_design_slots, 1, St);
+        undefined -> false
+    end.
+
+%% A process on a peer that keeps the messages it gets, for a test node
+%% the peer cannot send to; collected/1 returns them, oldest first.
+start_collector() ->
+    spawn(fun() -> collector([]) end).
+
+collector(Acc) ->
+    receive
+        {get, From} -> From ! {collected, lists:reverse(Acc)}, collector(Acc);
+        M -> collector([M | Acc])
+    end.
+
+collected(C) ->
+    C ! {get, self()},
+    receive {collected, L} -> L after 5000 -> [] end.

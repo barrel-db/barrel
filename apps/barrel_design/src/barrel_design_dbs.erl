@@ -43,7 +43,7 @@ init([]) ->
     ?TABLE = ets:new(?TABLE, [named_table, public, set, {read_concurrency, true}]),
     ok = barrel_design_cursor:new_table(),
     self() ! discover,
-    {ok, #{pids => #{}, seen => #{},
+    {ok, #{pids => #{}, seen => #{}, owners => #{},
            interval => application:get_env(barrel_design, discover_ms, 1000)}}.
 
 handle_call({ensure, Db, Mode}, _From, #{pids := Pids} = S) ->
@@ -54,11 +54,11 @@ handle_call({ensure, Db, Mode}, _From, #{pids := Pids} = S) ->
                 true -> {reply, {ok, Pid}, S};
                 false ->
                     {ok, New} = barrel_design_db:start_link(Db, Mode),
-                    {reply, {ok, New}, S#{pids := Pids#{Db => New}}}
+                    {reply, {ok, New}, owned(Db, New, S#{pids := Pids#{Db => New}})}
             end;
         error ->
             {ok, Pid} = barrel_design_db:start_link(Db, Mode),
-            {reply, {ok, Pid}, S#{pids := Pids#{Db => Pid}}}
+            {reply, {ok, Pid}, owned(Db, Pid, S#{pids := Pids#{Db => Pid}})}
     end;
 handle_call({stop, Db}, _From, #{pids := Pids} = S) ->
     case maps:take(Db, Pids) of
@@ -76,18 +76,35 @@ handle_info(discover, #{interval := Interval} = S) ->
     S1 = lists:foldl(fun discover/2, S, barrel_docdb:list_dbs()),
     erlang:send_after(Interval, self(), discover),
     {noreply, S1};
-handle_info({'EXIT', Pid, Reason}, #{pids := Pids, seen := Seen} = S) ->
-    case [Db || {Db, P} <- maps:to_list(Pids), P =:= Pid] of
-        [Db] ->
-            ets:delete(?TABLE, Db),
-            %% a process that crashed left its snapshots open
-            ok = barrel_design_cursor:release_db(Db),
-            Seen1 = case Reason of
-                normal -> maps:remove(Db, Seen);
-                _ -> Seen#{Db => refused(Db, Seen)}
+%% Cleanup follows the process that exited, even when ensure/2 already
+%% replaced it: its published entry (only if it still names it) and the
+%% snapshots it held go, not its replacement's.
+handle_info({'EXIT', Pid, Reason}, #{pids := Pids, seen := Seen, owners := Owners} = S) ->
+    case maps:take(Pid, Owners) of
+        {Db, Owners1} ->
+            %% a process that crashed left its snapshots and its store open:
+            %% the store's lock would keep its replacement out until every
+            %% process that looked the entry up had dropped it
+            ok = barrel_design_cursor:release_owner(Pid),
+            _ = case ets:lookup(?TABLE, Db) of
+                [{Db, #{pid := Pid, store := Store}}] ->
+                    true = ets:delete(?TABLE, Db),
+                    Store =/= undefined andalso barrel_design_store:close(Store);
+                _ ->
+                    ok
             end,
-            {noreply, S#{pids := maps:remove(Db, Pids), seen := Seen1}};
-        [] ->
+            case maps:find(Db, Pids) of
+                {ok, Pid} ->
+                    Seen1 = case Reason of
+                        normal -> maps:remove(Db, Seen);
+                        _ -> Seen#{Db => refused(Db, Seen)}
+                    end,
+                    {noreply, S#{pids := maps:remove(Db, Pids), seen := Seen1,
+                                 owners := Owners1}};
+                _ ->
+                    {noreply, S#{owners := Owners1}}
+            end;
+        error ->
             {noreply, S}
     end;
 handle_info(_Info, S) ->
@@ -107,10 +124,13 @@ discover(Db, #{pids := Pids, seen := Seen} = S) ->
     case not maps:is_key(Db, Pids) andalso Retry andalso follow(Db) of
         true ->
             {ok, Pid} = barrel_design_db:start_link(Db, restore),
-            S#{pids := Pids#{Db => Pid}};
+            owned(Db, Pid, S#{pids := Pids#{Db => Pid}});
         false ->
             S
     end.
+
+owned(Db, Pid, #{owners := Owners} = S) ->
+    S#{owners := Owners#{Pid => Db}}.
 
 %% A database with designs or publication records, or with a directory
 %% left under the root, which its process cleans up.

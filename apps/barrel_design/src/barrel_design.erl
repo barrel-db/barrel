@@ -377,7 +377,7 @@ query(Db, {Design, View}, Opts0) when is_binary(Db), is_map(Opts0) ->
                     %% one deadline for this call: the freshness wait, slot
                     %% waits, the scan and every guest call
                     Opts = Opts0#{deadline => request_deadline(Entry, Opts0)},
-                    read(Entry, Opts);
+                    revoked(read(Entry, Opts), Entry, Opts0);
                 {error, {unknown_view, _, _}} when is_map_key(continuation, Opts0) ->
                     %% the view the cursor read is no longer served
                     {error, stale_cursor};
@@ -385,6 +385,27 @@ query(Db, {Design, View}, Opts0) when is_binary(Db), is_map(Opts0) ->
             end;
         {error, _} = Error -> Error
     end.
+
+%% A read whose design was deactivated while it ran answers what a new
+%% call would: the view is unknown, or the cursor stale.
+revoked({error, Why} = Result, #{design := D, view := V}, Opts) ->
+    case is_revoked(Why) of
+        true ->
+            case maps:is_key(continuation, Opts) of
+                true -> {error, stale_cursor};
+                false -> {error, {unknown_view, D, V}}
+            end;
+        false ->
+            Result
+    end;
+revoked(Result, _Entry, _Opts) ->
+    Result.
+
+%% A reducer call refused or stopped by the deactivation, however deep
+%% the reduce steps wrapped it.
+is_revoked(revoked) -> true;
+is_revoked({reduce_failed, _, Why}) -> is_revoked(Why);
+is_revoked(_) -> false.
 
 read(Entry, #{continuation := Token} = Opts) ->
     %% the cursor's snapshot fixes what the read sees
@@ -441,7 +462,7 @@ freshness(_Pid, _Opts) -> ok.
 first_page(#{store := Store} = Entry, Opts) ->
     try barrel_design_store:snapshot(Store) of
         {ok, Snap} ->
-            case page(Entry, Snap, any, #{}, Opts) of
+            case first_scan(Entry, Snap, Opts) of
                 {ok, Rows, Meta, Ctx} ->
                     case maps:is_key(next, Ctx) orelse maps:get(pin, Opts, false) of
                         true ->
@@ -462,12 +483,22 @@ first_page(#{store := Store} = Entry, Opts) ->
         error:badarg -> {error, unavailable}
     end.
 
+%% The store can close under a read (the database closed, the design
+%% was deactivated, its process restarted): the read answers, it does
+%% not crash.
+first_scan(Entry, Snap, Opts) ->
+    try page(Entry, Snap, any, #{}, Opts)
+    catch
+        error:badarg -> {error, unavailable}
+    end.
+
 resume(#{instance := Inst, design := D, view := V, vid := Vid} = Entry, Token, Opts) ->
     case barrel_design_token:decode(Token) of
         {ok, #{<<"i">> := Inst, <<"d">> := D, <<"w">> := V, <<"c">> := Id, <<"g">> := G,
                <<"h">> := Hash, <<"n">> := Now, <<"p">> := P}} ->
             case barrel_design_cursor:lookup(Id) of
-                {ok, #{vid := Vid, instance := Inst, gen := G, snap := Snap}} ->
+                {ok, #{vid := Vid, instance := Inst, gen := G, snap := Snap, activation := Act}}
+                  when Act =:= map_get(activation, Entry) ->
                     try page(Entry, Snap, G, (position(P))#{now => Now, hash => Hash}, Opts) of
                         {ok, Rows, Meta, Ctx} ->
                             %% a read cut without progress may be retried with
@@ -544,22 +575,28 @@ page(#{vid := Vid, store := Store, instance := Inst} = Entry, Snap, Gen, Resume,
 %% A grouped read of a view with a Wasm reducer runs its guest calls under
 %% one slot of the node's budget, taken before the request's deadline,
 %% with the generation's reducer module loaded for the page.
-with_reducer(#{db := Db, design := Design}, #{reduce := #{module := D, export := E,
-                                                           value := VSpec},
-                                               limits := L} = Def, Opts, Read) ->
+with_reducer(#{db := Db, design := Design} = Entry, #{reduce := #{module := D, export := E,
+                                                                   value := VSpec},
+                                                       limits := L} = Def, Opts, Read) ->
     case barrel_design_index:reduce_mode(Def, Opts) of
         {true, _, _} ->
             Deadline = maps:get(deadline, Opts, infinity),
             case reducer_module(Db, D) of
                 {ok, H} ->
                     try
-                        case barrel_design_slots:acquire(Db, Deadline, Design) of
+                        Tag = case maps:get(activation, Entry, none) of
+                            none -> none;
+                            A -> {Design, A}
+                        end,
+                        case barrel_design_slots:acquire(Db, Deadline, Tag) of
                             {ok, Slot} ->
                                 try Read(Opts#{reducer => reducer(H, D, E, VSpec, L, Slot, Deadline)})
                                 after barrel_design_slots:release(Slot)
                                 end;
                             {error, timeout} ->
-                                {error, {timeout, slot}}
+                                {error, {timeout, slot}};
+                            {error, revoked} = Revoked ->
+                                Revoked
                         end
                     after
                         barrel_design_modules:release(D)
@@ -619,9 +656,12 @@ progress(#{next := Next, start := Start} = Ctx) ->
 progress(Ctx) ->
     Ctx.
 
-pin(#{worker := Worker, instance := Inst, vid := Vid}, #{gen := G, modules := Mods}, Snap) ->
-    case barrel_design_db:pin(Worker, Inst, Vid, G, Snap, Mods) of
+pin(#{worker := Worker, instance := Inst, vid := Vid} = Entry, #{gen := G, modules := Mods},
+    Snap) ->
+    case barrel_design_cursor:pin(Worker, Inst, Vid, G, Snap, Mods,
+                                  maps:get(activation, Entry, none)) of
         {ok, Id} -> {ok, Id};
+        {error, revoked} -> {error, revoked};
         {error, _} -> {error, unavailable}
     end.
 
@@ -768,9 +808,10 @@ view_entry(Db, Design, View) ->
                         #{designs := #{Design := #{views := #{View := D}}}} -> D;
                         _ -> #{}
                     end,
+                    Act = maps:get(Design, maps:get(activations, Published, #{}), none),
                     {ok, #{pid => Pid, vid => Vid, store => Store, instance => Inst,
                            design => Design, view => View, worker => Worker, db => Db,
-                           def => Def}};
+                           def => Def, activation => Act}};
                 error -> {error, {unknown_view, Design, View}}
             end;
         {error, not_found} ->

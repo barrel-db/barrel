@@ -164,7 +164,9 @@ fold(#{ref := Ref}, Lower, Upper, Fun, Acc0, Snapshot) ->
     end,
     {ok, It} = rocksdb:iterator(Ref, Opts),
     try loop(rocksdb:iterator_move(It, first), It, Fun, Acc0)
-    after rocksdb:iterator_close(It)
+    after
+        %% a store closed meanwhile has dropped its iterators already
+        try rocksdb:iterator_close(It) catch error:badarg -> ok end
     end.
 
 loop({ok, K, V}, It, Fun, Acc) ->

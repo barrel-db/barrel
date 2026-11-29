@@ -7,7 +7,7 @@
 -export([paged_subtotals_stay_on_checkpoint/1, single_page_pin/1, token_refusals/1,
          timing_options_outside_hash/1, expired_rows_bound_scans/1, eviction/1, expiry/1,
          crosses_generation_switch/1, release_early/1, switch_leaves_no_old_keys/1,
-         leftover_generations_swept/1]).
+         leftover_generations_swept/1, late_pin_after_withdrawal/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -22,10 +22,11 @@ all() ->
     [paged_subtotals_stay_on_checkpoint, single_page_pin, token_refusals,
      timing_options_outside_hash, expired_rows_bound_scans, eviction, expiry,
      crosses_generation_switch, release_early, switch_leaves_no_old_keys,
-     leftover_generations_swept].
+     leftover_generations_swept, late_pin_after_withdrawal].
 
 init_per_suite(Config) ->
-    ok = barrel_design_test_util:start(Config),
+    ok = barrel_design_test_util:start(Config,
+                                       #{publisher => barrel_design_test_util:self_publisher()}),
     Config.
 
 end_per_suite(_Config) ->
@@ -202,7 +203,7 @@ expiry(Config) ->
         barrel_design:query(Db, ?V, #{reduce => false, limit => 2, continuation => C}).
 
 held(Db) ->
-    ets:select_count(barrel_design_cursors, [{{'_', Db, '_', '_', '_', '_', '_', '_'}, [], [true]}]).
+    ets:select_count(barrel_design_cursors, [{{'_', Db, '_', '_', '_', '_', '_', '_', '_', '_'}, [], [true]}]).
 
 %% A read that started before a rebuild keeps reading its generation to
 %% the end, consistently, while new reads get the new one.
@@ -300,3 +301,47 @@ leftover_generations_swept(Config) ->
         ?assertEqual([], gen_kvs(store(Db), 1)),
         ?assertEqual(Want, pages(Db, #{reduce => false, limit => 1000}))
     end, [Gen1, Rows]).
+
+%% A first page scanned before a withdrawal pins after it, once the same
+%% name and version were installed again in the same database (same
+%% process, view id and generation 1): the pin is refused, so the old
+%% snapshot never pairs with the new installation. A token saved before
+%% the withdrawal answers stale_cursor.
+late_pin_after_withdrawal(Config) ->
+    Db = ?config(db, Config),
+    [{ok, _} = barrel_docdb:put_doc(Db, inv(I)) || I <- lists:seq(1, 20)],
+    {ok, _} = barrel_design:install(Db, design(1, ?SELECT), #{}, #{publish => true}),
+    ok = wait_caught_up(Db, ?V),
+    {ok, _, #{continuation := Saved}} = barrel_design:query(Db, ?V, #{reduce => false, limit => 2}),
+    {ok, #{pid := Worker}} = barrel_design_dbs:lookup(Db),
+    Self = self(),
+    Once = atomics:new(1, []),
+    ok = meck:new(barrel_design_cursor, [passthrough, no_link]),
+    ok = meck:expect(barrel_design_cursor, pin, fun(W, I, Vid, G, Snap, Mods, Act) ->
+        case atomics:compare_exchange(Once, 1, 0, 1) of
+            ok -> Self ! {pinning, self()}, receive go -> ok end;
+            _ -> ok
+        end,
+        meck:passthrough([W, I, Vid, G, Snap, Mods, Act])
+    end),
+    try
+        Reader = spawn(fun() ->
+            Self ! {read, self(), barrel_design:query(Db, ?V, #{reduce => false, limit => 2})}
+        end),
+        receive {pinning, Reader} -> ok after 10000 -> error(no_pin) end,
+        ok = barrel_design:uninstall(Db, <<"ar">>, #{withdraw => true}),
+        {ok, _} = barrel_design:install(Db, design(1, ?SELECT), #{}),
+        ok = wait_caught_up(Db, ?V),
+        %% the same database process, view id and generation number
+        {ok, #{pid := Worker}} = barrel_design_dbs:lookup(Db),
+        {ok, #{generation := 1, status := complete}} = barrel_design:status(Db, ?V),
+        Before = held(Db),
+        Reader ! go,
+        ?assertEqual({error, {unknown_view, <<"ar">>, <<"open">>}},
+                     receive {read, Reader, R} -> R after 10000 -> error(no_answer) end),
+        ?assertEqual(Before, held(Db))
+    after
+        meck:unload(barrel_design_cursor)
+    end,
+    ?assertEqual({error, stale_cursor},
+                 barrel_design:query(Db, ?V, #{reduce => false, limit => 2, continuation => Saved})).
