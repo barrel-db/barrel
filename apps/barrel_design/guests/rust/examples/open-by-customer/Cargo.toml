@@ -1,0 +1,13 @@
+[package]
+name = "open-by-customer"
+version = "0.1.0"
+description = "The receivables map of the barrel_design example, in Rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+barrel-v1 = { path = "../../barrel-v1" }
