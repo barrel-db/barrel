@@ -8,6 +8,7 @@ name: CI
 #   - faiss:    optional FAISS backend leg (needs the FAISS C++ library)
 #   - design:   optional barrel_design leg (erlang_wasm, OTP 29)
 #   - server:   network server leg (pulls livery + transports)
+#   - design_server: the network server with barrel_design (OTP 29)
 #   - s3:       S3 attachment-backend leg (real RustFS + Garage)
 #   - barrel-lite: TypeScript client (typecheck, build, unit tests)
 #   - package:  each published app's docs and Hex package, built the way
@@ -368,6 +369,29 @@ jobs:
       # run every server suite (REST, sync/rep/convergence, att, auth, spaces,
       # cors, audit, encryption, timeline, and the MCP suites), not just the base
       - run: rebar3 as server ct
+
+  design_server:
+    name: Network server with barrel_design (OTP 29)
+    runs-on: ubuntu-latest
+    container:
+      image: erlang:29
+    steps:
+      - uses: actions/checkout@v4
+      - name: System dependencies
+        run: |
+          apt-get update
+          apt-get install -y cmake build-essential libssl-dev zlib1g-dev \
+            libsnappy-dev liblz4-dev libzstd-dev
+          git config --global --add safe.directory '*'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rebar3
+          key: rebar3-design-server-${{ hashFiles('rebar.lock', 'apps/barrel_design/rebar.config') }}
+      - run: rebar3 as design_server compile
+      # the design routes with barrel_design running, and the route table
+      # against priv/openapi.yaml with the design group answering
+      - run: rebar3 as design_server ct --dir apps/barrel_server/test --suite barrel_server_design_SUITE,barrel_server_SUITE,barrel_server_auth_SUITE
+      - run: rebar3 as design_server release -n barrel_server
 
   e2e-replication:
     name: E2E replication (two containers)

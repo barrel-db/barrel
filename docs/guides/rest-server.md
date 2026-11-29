@@ -176,6 +176,55 @@ Registering cards, working sets, imports and switching offline need a
 global token. Tokens for remote servers live in the node's
 `ctx_credentials`, never in a card.
 
+## Designs and views
+
+With barrel_design in the release (`rebar3 as design_server release -n
+barrel_server`, OTP 29), the `design` routes install designs and read their
+views. Without it they answer 501 `designs_unavailable`.
+
+```
+GET    /db/:db/_design                           installed designs
+GET    /db/:db/_design/_published                publication states
+GET    /db/:db/_design/:name                     a manifest as JSON
+PUT    /db/:db/_design/:name                     install: {"design", "modules", "publish"}
+DELETE /db/:db/_design/:name                     uninstall (?withdraw=true signs a withdrawal)
+GET    /db/:db/_design/:name/_view/:view         query
+POST   /db/:db/_design/:name/_view/:view/_refresh
+GET    /db/:db/_design/:name/_view/:view/_status
+POST   /db/:db/_design/:name/_view/:view/_rebuild
+```
+
+```console
+$ curl -XPUT localhost:8080/db/sales/_design/totals -H 'content-type: application/json' \
+    -H "authorization: Bearer $TOKEN" \
+    -d '{"design": {"name": "totals", "version": 1, "views": {"by_customer": {
+          "select": "SELECT * FROM db WHERE type = '\''sale'\''",
+          "key": {"path": ["customer"], "type": "text"},
+          "value": {"path": ["cents"], "type": "i64"}, "reduce": "_sum"}}}}'
+$ curl "localhost:8080/db/sales/_design/totals/_view/by_customer?group_level=exact" \
+    -H "authorization: Bearer $TOKEN"
+```
+
+- Modules travel in the same body: `"modules": {"<sha256 hex>": {"wat": "(module ...)"}}`
+  in JSON, or byte strings in CBOR (`content-type: application/cbor`).
+- A design that runs Wasm needs a global principal (global bearer, signed
+  request or mTLS). A capability token with `admin` installs native designs,
+  uninstalls and rebuilds; `designs => #{wasm_installers => db_admins}` lets it
+  install Wasm too, which runs its code in this node.
+- Without auth, installing, uninstalling and rebuilding answer 403
+  `auth_required` unless `designs => #{allow_unauthenticated_management => true}`.
+- An install body is capped at `designs => #{max_install_body => Bytes}`
+  (24 MiB): larger ones answer 413 before they are read.
+- Query parameters: `key`, `start_key`, `end_key` and `key_prefix` as JSON,
+  `inclusive_end`, `limit`, `reduce`, `group_level` (a number or `exact`),
+  `timeout_ms`, `continuation` (the previous page's token) and `wait_for`
+  (`<instance_id>.<base64url last_seq>`). Each request has its own deadline;
+  a read cut by it answers 503 with the rows it finished and a continuation.
+- Statement documents (ids starting with `barrel_design:`) need `admin` to be
+  written from a capability token, and barrel_design's catalog (local
+  documents under `barrel_design/`) is never writable from outside, by any
+  principal.
+
 ## Auth
 
 Unconfigured, the server is open. Set bearer tokens to lock it:

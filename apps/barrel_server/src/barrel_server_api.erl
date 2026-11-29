@@ -18,6 +18,8 @@
 %%%   <li>`search'   - vector/bm25/hybrid search.</li>
 %%%   <li>`spaces'   - the agent layer (`/spaces', `/handoffs').</li>
 %%%   <li>`contexts' - context cards and federated queries.</li>
+%%%   <li>`design'   - barrel_design designs and views (`/db/:db/_design');
+%%%                    answers 501 when barrel_design is not running.</li>
 %%%   <li>`mcp'      - the MCP endpoint (empty when disabled).</li>
 %%% </ul>
 %%%
@@ -41,7 +43,7 @@
 -export([routes/0, routes/1, router/0, router/1, groups/0]).
 
 -type group() :: meta | db | sync | timeline | search | spaces | contexts
-               | mcp.
+               | design | mcp.
 -type route() :: {binary(), binary(), term()}.
 -export_type([group/0, route/0]).
 
@@ -50,7 +52,7 @@
 %% Every group, in a stable order. `meta' first so `/' and `/health'
 %% keep working in the standalone service.
 -define(ALL_GROUPS, [meta, db, timeline, sync, search, spaces, contexts,
-                     mcp]).
+                     design, mcp]).
 
 %%====================================================================
 %% API
@@ -178,5 +180,7 @@ group_routes(spaces) ->
     barrel_server_spaces:routes();
 group_routes(contexts) ->
     barrel_server_contexts:routes();
+group_routes(design) ->
+    barrel_server_design:routes();
 group_routes(mcp) ->
     barrel_server_mcp:routes().

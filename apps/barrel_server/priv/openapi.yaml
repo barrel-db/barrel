@@ -67,6 +67,8 @@ tags:
     description: Agent-to-agent task handoffs.
   - name: Contexts
     description: Context cards, federated queries and working sets.
+  - name: Designs
+    description: barrel_design designs, publications and views (501 without barrel_design).
 paths:
   /:
     get:
@@ -1907,6 +1909,163 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /db/{db}/_design:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+    get:
+      tags: [Designs]
+      summary: Installed designs
+      description: Each installed design's name, version and view names. Needs `read`.
+      responses:
+        '200':
+          description: The designs.
+        '501':
+          description: barrel_design is not running.
+  /db/{db}/_design/_published:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+    get:
+      tags: [Designs]
+      summary: Publication states
+      description: |
+        Applies the database's publication statements now and reports each
+        name: its state (active, withdrawn, version_conflict,
+        refused_by_policy, waiting_for_modules, local_install), origin,
+        accepted mark, provenance, and the state of each statement. Needs
+        `read`.
+      responses:
+        '200':
+          description: The report.
+  /db/{db}/_design/{name}:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+      - $ref: '#/components/parameters/DesignName'
+    get:
+      tags: [Designs]
+      summary: A design's manifest
+      description: The installed manifest as JSON, digests in lowercase hex. Needs `read`.
+      responses:
+        '200':
+          description: The manifest.
+        '404':
+          description: No such design.
+    put:
+      tags: [Designs]
+      summary: Install or publish a design
+      description: |
+        Body: `{"design": Manifest, "modules": {"<sha256 hex>": {"wat": Text}},
+        "publish": false}` as JSON, or the same as CBOR where a module may be
+        a byte string. A design that runs Wasm needs a global principal
+        unless the server sets `designs.wasm_installers = db_admins`; a
+        capability token needs `admin`. `publish: true` signs it with the
+        server's key when `may_sign` allows the name. Bodies above
+        `designs.max_install_body` (24 MiB) answer 413.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [design]
+          application/cbor:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Installed (or unchanged), with each view's status.
+        '403':
+          description: wasm_install_not_allowed, auth_required, or a missing right.
+        '409':
+          description: version_conflict, stale_version, published_design or not_allowed_to_publish.
+        '413':
+          description: The body or a module is too large.
+    delete:
+      tags: [Designs]
+      summary: Uninstall or withdraw a design
+      description: Removes the design, its views and their rows. `?withdraw=true` signs a withdrawal of a published design. Needs `admin`.
+      parameters:
+        - name: withdraw
+          in: query
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Removed.
+        '404':
+          description: No such design.
+        '409':
+          description: The name is published (use withdraw).
+  /db/{db}/_design/{name}/_view/{view}:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+      - $ref: '#/components/parameters/DesignName'
+      - $ref: '#/components/parameters/ViewName'
+    get:
+      tags: [Designs]
+      summary: Query a view
+      description: |
+        Rows, or groups when `reduce` is true. `key`, `start_key`, `end_key`
+        and `key_prefix` are JSON values. `continuation` is the token of the
+        previous page (base64url); a token carries no deadline, so each
+        request has its own (`timeout_ms`, else the view's read timeout).
+        `wait_for` is `<instance_id>.<base64url last_seq>`. A read cut by its
+        deadline answers 503 with the rows it finished and, when it moved, a
+        continuation. Needs `read`.
+      parameters:
+        - {name: key, in: query, schema: {type: string}}
+        - {name: start_key, in: query, schema: {type: string}}
+        - {name: end_key, in: query, schema: {type: string}}
+        - {name: key_prefix, in: query, schema: {type: string}}
+        - {name: inclusive_end, in: query, schema: {type: boolean}}
+        - {name: limit, in: query, schema: {type: integer}}
+        - {name: reduce, in: query, schema: {type: boolean}}
+        - {name: group_level, in: query, schema: {type: string}}
+        - {name: timeout_ms, in: query, schema: {type: integer}}
+        - {name: continuation, in: query, schema: {type: string}}
+        - {name: wait_for, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: Rows and meta.
+        '409':
+          description: stale_cursor.
+        '503':
+          description: building, or timeout with the rows finished and a continuation.
+  /db/{db}/_design/{name}/_view/{view}/_refresh:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+      - $ref: '#/components/parameters/DesignName'
+      - $ref: '#/components/parameters/ViewName'
+    post:
+      tags: [Designs]
+      summary: Catch a view up
+      description: Waits until the view covers the database's last write as of the call. Needs `read`.
+      responses:
+        '200':
+          description: The checkpoint reached.
+  /db/{db}/_design/{name}/_view/{view}/_status:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+      - $ref: '#/components/parameters/DesignName'
+      - $ref: '#/components/parameters/ViewName'
+    get:
+      tags: [Designs]
+      summary: View status
+      description: Generation, build status, checkpoint, errors and guest counters. Needs `read`.
+      responses:
+        '200':
+          description: The status.
+  /db/{db}/_design/{name}/_view/{view}/_rebuild:
+    parameters:
+      - $ref: '#/components/parameters/Db'
+      - $ref: '#/components/parameters/DesignName'
+      - $ref: '#/components/parameters/ViewName'
+    post:
+      tags: [Designs]
+      summary: Rebuild a view
+      description: Builds a new generation from every document; the current one serves until it has caught up. Needs `admin`.
+      responses:
+        '200':
+          description: The new generation.
 components:
   securitySchemes:
     bearerAuth:
@@ -1923,6 +2082,20 @@ components:
       schema:
         type: string
       description: Database name.
+    DesignName:
+      name: name
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Design name.
+    ViewName:
+      name: view
+      in: path
+      required: true
+      schema:
+        type: string
+      description: View name.
     Id:
       name: id
       in: path

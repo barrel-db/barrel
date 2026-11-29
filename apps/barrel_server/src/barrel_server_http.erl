@@ -95,7 +95,8 @@ middleware() ->
         undefined -> [];
         AuthState -> [{barrel_server_auth, AuthState}]
     end,
-    Base ++ Cors ++ Auth.
+    %% design state is protected in every mode, open servers included
+    Base ++ Cors ++ Auth ++ [{barrel_server_design_guard, #{}}].
 
 %% The standalone service serves every group (DB surface + agent layer +
 %% MCP + `/' and `/health'). The grouped, embeddable table lives in
@@ -444,15 +445,30 @@ bulk_docs(Req) ->
     with_db(Req, fun(Db) ->
         with_json(Req, fun(Body) ->
             Docs = maps:get(<<"docs">>, Body, []),
+            case guard_docs(Req, Docs) of
+                ok -> bulk_put(Req, Db, Docs);
+                {error, 403, Reason} -> barrel_server_design_guard:deny(Reason)
+            end
+        end)
+    end).
+
+%% Every id the body names goes through the design guard.
+guard_docs(Req, Docs) ->
+    Principal = barrel_server_design_guard:principal(Req),
+    DbName = livery_req:binding(<<"db">>, Req),
+    lists:foldl(fun(#{<<"id">> := Id}, ok) when is_binary(Id) ->
+                        barrel_server_design_guard:check(Principal, DbName, {doc, Id}, write);
+                   (_, Acc) -> Acc
+                end, ok, Docs).
+
+bulk_put(Req, Db, Docs) ->
             case barrel:put_docs(Db, Docs, prov_opts(Req)) of
                 {error, _} = Err ->
                     error_resp(Err);
                 Results ->
                     json_resp(201,
                               #{results => [batch_result(R) || R <- Results]})
-            end
-        end)
-    end).
+            end.
 
 %% Provenance from write headers (batch-wide for bulk writes);
 %% validation happens in the writer and maps to 400 on failure.

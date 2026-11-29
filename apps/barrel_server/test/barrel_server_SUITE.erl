@@ -10,6 +10,7 @@
 -module(barrel_server_SUITE).
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
+-export([t_design_routes_unavailable/1, t_open_server_design_guard/1]).
 -export([t_db_names/1, t_missing_db/1, t_find_pages/1, t_ready/1, t_openapi_matches_routes/1, 
     t_db_lifecycle/1,
     t_doc_crud/1,
@@ -65,7 +66,7 @@ all() ->
      t_attachment_conditional_headers_unenforced_on_blob,
      t_attachment_bad_if_none_match,
      t_attachment_disabled_internal_db, t_db_names, t_missing_db, t_find_pages, t_ready,
-     t_openapi_matches_routes].
+     t_openapi_matches_routes, t_design_routes_unavailable, t_open_server_design_guard].
 
 init_per_suite(Config) ->
     %% Load first, then override env (application:load resets to .app defaults).
@@ -751,3 +752,34 @@ t_attachment_bad_if_none_match(Config) ->
     {400, Err} = req_h(put, url("/doc/bad-inm-doc/att/f.txt", B), Headers, <<"x">>),
     ?assertEqual(<<"bad_if_none_match">>, maps:get(<<"error">>, Err)),
     ok.
+
+%% Without barrel_design the design routes answer 501.
+t_design_routes_unavailable(Config) ->
+    case whereis(barrel_design_sup) of
+        undefined ->
+            B = ?config(base, Config),
+            Db = B ++ "/db/" ++ ?DB,
+            {501, #{<<"error">> := <<"designs_unavailable">>}} = req(get, Db ++ "/_design", <<>>),
+            {501, _} = req(get, Db ++ "/_design/x/_view/v", <<>>),
+            ok;
+        _ ->
+            {skip, barrel_design_running}
+    end.
+
+%% An open server refuses statement writes unless the operator allows
+%% unauthenticated management, and never writes barrel_design's catalog.
+t_open_server_design_guard(Config) ->
+    B = ?config(base, Config),
+    Db = B ++ "/db/" ++ ?DB,
+    {403, #{<<"error">> := <<"auth_required">>}} =
+        req_json(put, Db ++ "/doc/barrel_design:d:1:publish:00", #{}),
+    {403, #{<<"error">> := <<"auth_required">>}} =
+        req_json(post, Db ++ "/_bulk_docs", #{<<"docs">> => [#{<<"id">> => <<"barrel_design:x">>}]}),
+    application:set_env(barrel_server, designs, #{allow_unauthenticated_management => true}),
+    try
+        {201, _} = req_json(put, Db ++ "/doc/barrel_design:d:1:publish:00", #{}),
+        {403, #{<<"error">> := <<"reserved_for_design_service">>}} =
+            req_json(put, Db ++ "/_sync/local/barrel_design%2Fdesign%2Fd", #{})
+    after
+        application:unset_env(barrel_server, designs)
+    end.

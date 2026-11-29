@@ -5,7 +5,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Design routes under `/db/:db/_design`: install, publish, read and manage barrel_design designs and query their views, when barrel_design is in the release (a new `design_server` build profile); 501 otherwise. Installing Wasm is reserved to global principals by default, management needs `admin` and authentication, and install bodies are capped before they are read.
+
 ### Changed
+- barrel_design's catalog can no longer be written through the replication wire by anyone, and its publication records need `admin` from a capability token, over REST, the replication wire, `_bulk_docs` and MCP alike.
 - A query without `deadline_ms` no longer runs without limit when it reads a registered source such as a view: the source's own read timeout applies. A deadline reported in-band, and a stop at `max_rows`, now come with a continuation that resumes at the first row not sent.
 
 ## [1.16.1] - 2026-11-16
