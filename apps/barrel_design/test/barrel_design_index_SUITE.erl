@@ -13,7 +13,7 @@
          selector_edit_rebuilds/1, upgrade_with_readers_in_flight/1, read_options/1,
          grouped_scan_budget/1, install_rules/1, encrypted_rows/1, install_from_wat/1,
          corrected_version_replaces_stalled/1, stalled_loop_replaced/1,
-         two_failing_generations_back_off/1]).
+         two_failing_generations_back_off/1, idle_view_does_not_write/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -31,7 +31,7 @@ all() ->
      caption_edit_reuses_index, selector_edit_rebuilds,
      upgrade_with_readers_in_flight, read_options, grouped_scan_budget, install_rules,
      encrypted_rows, install_from_wat, corrected_version_replaces_stalled,
-     stalled_loop_replaced, two_failing_generations_back_off].
+     stalled_loop_replaced, two_failing_generations_back_off, idle_view_does_not_write].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config),
@@ -669,3 +669,62 @@ remote_version(Author) ->
     V = barrel_version:new(barrel_hlc:new_hlc(), Author),
     VV = barrel_vv:bump(barrel_vv:new(), V),
     {barrel_version:to_token(V), barrel_vv:encode(VV)}.
+
+%% A caught-up view polls without writing; the next change is written
+%% as one batch holding its rows and the state. An empty database's
+%% first build still records that it completed.
+idle_view_does_not_write(Config) ->
+    Db = ?config(db, Config),
+    seed(Db, 3),
+    install_native(Db),
+    ok = wait_caught_up(Db, ?V),
+    {ok, #{views := #{?V := #{pid := P}}}} = barrel_design_dbs:lookup(Db),
+    S = trace:session_create(idle_writes, self(), []),
+    _ = trace:function(S, {barrel_design_store, write, 2}, true, [local]),
+    _ = trace:process(S, P, true, [call, 'receive']),
+    {Ticks, Idle} = idle_ticks(P, 5, 0, []),
+    ?assert(Ticks >= 5),
+    ?assertEqual([], Idle),
+    {ok, _} = barrel_docdb:put_doc(Db, inv(101)),
+    ok = wait_caught_up(Db, ?V),
+    _ = trace:session_destroy(S),
+    Writes = drain_writes(P, []),
+    ?assertMatch([_], Writes),
+    [Ops] = Writes,
+    ?assert(lists:any(fun({put, <<"r", _/binary>>, _}) -> true; (_) -> false end, Ops)),
+    ?assert(lists:any(fun({put, <<"s", _/binary>>, _}) -> true; (_) -> false end, Ops)),
+    Empty = <<Db/binary, "_empty">>,
+    _ = barrel_docdb:delete_db(Empty),
+    {ok, _} = barrel_docdb:create_db(Empty),
+    try
+        {ok, _} = barrel_design:install(Empty, native_design(1), #{}),
+        ok = barrel_design_test_util:wait_until(fun() ->
+            case barrel_design:status(Empty, ?V) of
+                {ok, #{status := complete}} -> true;
+                _ -> false
+            end
+        end, 10000),
+        {ok, #{store := Store}} = barrel_design_dbs:lookup(Empty),
+        {ok, #{current := #{complete := true}}} = barrel_design_index:read_state(
+            Store, barrel_design_index:view_id(<<"ar">>, <<"open">>))
+    after
+        _ = barrel_design:uninstall(Empty, <<"ar">>),
+        _ = barrel_docdb:delete_db(Empty)
+    end.
+
+idle_ticks(_P, 0, N, Writes) -> {N, Writes};
+idle_ticks(P, Left, N, Writes) ->
+    receive
+        {trace, P, 'receive', tick} -> idle_ticks(P, Left - 1, N + 1, Writes);
+        {trace, P, call, {barrel_design_store, write, [_, Ops]}} ->
+            idle_ticks(P, Left, N, [Ops | Writes]);
+        {trace, P, _, _} -> idle_ticks(P, Left, N, Writes)
+    after 10000 -> {N, Writes}
+    end.
+
+drain_writes(P, Acc) ->
+    receive
+        {trace, P, call, {barrel_design_store, write, [_, Ops]}} -> drain_writes(P, [Ops | Acc]);
+        {trace, P, _, _} -> drain_writes(P, Acc)
+    after 200 -> lists:reverse(Acc)
+    end.
