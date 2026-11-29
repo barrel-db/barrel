@@ -183,9 +183,24 @@ In your `sys.config`:
 
 ```erlang
 {barrel_docdb, [
-    {data_dir, "data/barrel_docdb"}
+    {data_dir, "data/barrel_docdb"},
+    %% directories no database may use, held from startup
+    {reserved_paths, ["data/my_app"]}
 ]}.
 ```
+
+### Reserve a directory for your application
+
+If your application keeps its own files next to docdb's, reserve the directory so no database can be created, opened, restored or branched into it:
+
+```erlang
+ok = barrel_docdb:reserve_path("data/my_app"),
+%% or, to learn when the reservation is lost:
+{ok, Watch} = barrel_docdb:reserve_path_watched("data/my_app"),
+receive {'DOWN', Watch, process, _, _} -> reserve_again end.
+```
+
+A reservation fails with `{error, {path_in_use, _}}` when a database already uses the directory, closed databases included. `release_path/1` (or `release_path_watched/2`) gives it back, and `path_reservation/1` tells who holds one. Opening a database claims its directory and fails with `{error, paths_registry_unavailable}` if that claim is not confirmed within 2 seconds; you can retry.
 
 ## Requirements
 
@@ -198,7 +213,7 @@ Add to your `rebar.config`:
 
 ```erlang
 {deps, [
-    {barrel_docdb, "~> 3.2"}
+    {barrel_docdb, "~> 3.4"}
 ]}.
 ```
 
@@ -214,8 +229,11 @@ barrel_docdb_sup
 ├── barrel_path_dict       (Path interning for posting lists)
 ├── barrel_query_cursor    (Chunked query cursors)
 ├── barrel_parallel        (Worker pool for parallel queries)
+├── barrel_db_watch        (Finds restarted and failed database writers)
+├── barrel_docdb_paths     (Database directory claims and reserved paths)
 ├── barrel_db_sup          (Database supervisor)
-│   └── barrel_db_server   (Per-database process)
+│   └── barrel_db_instance_sup   (One per database)
+│       └── barrel_db_server     (Per-database writer)
 └── barrel_rep_tasks       (Replication task manager)
 ```
 
@@ -227,11 +245,13 @@ barrel_docdb_sup
 |----------|-------------|
 | `put_doc/2,3`, `put_docs/2,3` | Create or update documents |
 | `get_doc/2,3`, `get_docs/2,3` | Get documents by ID |
-| `delete_doc/2,3`, `delete_docs/2` | Delete documents |
+| `delete_doc/2,3` | Delete documents |
 | `query/2,3`, `find/2,3` | Query documents (BQL / find) |
 | `fold_docs/3,4` | Iterate documents |
 | `get_conflicts/2`, `resolve_conflict/4` | Inspect and resolve conflicts |
 | `db_exists/2`, `db_info/1`, `db_observed_version/1` | Database presence, stats, instance id and last write HLC |
+| `store_env/1` | Storage environment of an open database, so a derived store can share its encryption key |
+| `reserve_path/1`, `reserve_path_watched/1,2`, `path_reservation/1` | Keep databases out of a directory your application owns |
 
 ### Timeline & Replication
 
@@ -248,6 +268,7 @@ barrel_docdb_sup
 | `put_attachment/4,5`, `get_attachment/3` | Store and read attachments |
 | `open_attachment_stream/3`, `open_attachment_writer/4,5` | Streamed attachments |
 | `get_changes/3` | Read the changes feed |
+| `read_feed/3` | Read one page of the changes feed from a single snapshot, for an index that follows a database |
 | `subscribe/2`, `subscribe_query/2` | Subscribe to changes |
 
 ## Support
