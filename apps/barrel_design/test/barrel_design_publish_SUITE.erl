@@ -156,7 +156,9 @@ wait_totals(R, P, Db, Name) ->
         end
     end).
 
-until(Fun) -> until(Fun, 300).
+%% Waits on a condition for up to 120 s: replication and policy decisions
+%% on a loaded host take longer than on an idle one.
+until(Fun) -> until(Fun, 1200).
 until(_Fun, 0) -> {error, timeout};
 until(Fun, N) ->
     case try Fun() catch _:_ -> false end of

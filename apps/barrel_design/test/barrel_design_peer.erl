@@ -63,9 +63,10 @@ boot(#{carrier := Carrier, name := Name, port := Port, certs := Certs} = Spec) -
     Args = dist_args(Carrier, Port, Certs)
         ++ ["-setcookie", "barrel_design_test"]
         ++ lists:append([["-pa", P] || P <- code:get_path()]),
+    %% a loaded host can take far longer than peer's 15 s default to boot
     {ok, Pid, Node} = peer:start(#{name => list_to_atom(Name), host => ?HOST,
                                    longnames => true, connection => standard_io,
-                                   args => Args}),
+                                   args => Args, wait_boot => 120000}),
     Spec#{peer => Pid, node => Node}.
 
 dist_args(tcp, _Port, _Certs) ->
