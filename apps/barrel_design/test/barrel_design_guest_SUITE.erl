@@ -6,7 +6,8 @@
          rows_from_fields/1, fresh_state/1, out_of_fuel/1, deadline_kills/1,
          memory_grow_refused/1, field_limits/1, row_limits/1, invalid_rows/1,
          partial_emits_discarded/1, host_call_limit/1, one_load_per_digest/1,
-         reload_after_cache_restart/1, preview_wat/1, wat_module_identity/1]).
+         reload_after_cache_restart/1, preview_wat/1, wat_module_identity/1,
+         module_monitors_settle/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -20,7 +21,7 @@ groups() ->
      {runner, [], [rows_from_fields, fresh_state, out_of_fuel, deadline_kills,
                    memory_grow_refused, field_limits, row_limits, invalid_rows,
                    partial_emits_discarded, host_call_limit]},
-     {holder, [], [one_load_per_digest, reload_after_cache_restart]}].
+     {holder, [], [one_load_per_digest, reload_after_cache_restart, module_monitors_settle]}].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config),
@@ -327,3 +328,39 @@ wait_registered(Name) ->
         undefined -> receive after 10 -> wait_registered(Name) end;
         _ -> ok
     end.
+
+%% A user stays monitored while it holds a claim on some digest, and no
+%% longer once it released every claim: repeated claims on one digest,
+%% claims on two, and several users all come back to the baseline,
+%% while a user killed with a claim is still cleaned up.
+module_monitors_settle(_Config) ->
+    {ok, D1, B1} = barrel_design:module({wat, guest("by_customer.wat")}),
+    {ok, D2, B2} = barrel_design:module({wat, guest("reducers.wat")}),
+    #{monitors := Base, resident := Res0} = barrel_design_modules:info(),
+    Self = self(),
+    Run = fun(Fun) ->
+        P = spawn(fun() -> Fun(), Self ! {done, self()}, receive stop -> ok end end),
+        receive {done, P} -> P after 5000 -> error(user_hung) end
+    end,
+    Acquire = fun(D, B) -> {ok, _} = barrel_design_modules:acquire(D, B) end,
+    Release = fun(D) -> ok = barrel_design_modules:release(D) end,
+    P1 = Run(fun() ->
+        [Acquire(D1, B1) || _ <- [1, 2, 3]],
+        [Release(D1) || _ <- [1, 2, 3]]
+    end),
+    P2 = Run(fun() -> Acquire(D1, B1), Acquire(D2, B2), Release(D1), Release(D2) end),
+    Ps = [Run(fun() -> Acquire(D1, B1), Release(D1) end) || _ <- [1, 2, 3]],
+    #{monitors := Base, resident := Res1} = barrel_design_modules:info(),
+    ?assertEqual(maps:get(D1, Res0, 0), maps:get(D1, Res1, 0)),
+    ?assertEqual(maps:get(D2, Res0, 0), maps:get(D2, Res1, 0)),
+    Held = spawn(fun() -> Acquire(D2, B2), Self ! {held, self()}, receive stop -> ok end end),
+    receive {held, Held} -> ok after 5000 -> error(not_held) end,
+    #{monitors := M1} = barrel_design_modules:info(),
+    ?assertEqual(Base + 1, M1),
+    exit(Held, kill),
+    ok = barrel_design_test_util:wait_until(fun() ->
+        #{monitors := M, resident := R} = barrel_design_modules:info(),
+        M =:= Base andalso maps:get(D2, R, 0) =:= maps:get(D2, Res0, 0)
+    end, 5000),
+    [P ! stop || P <- [P1, P2 | Ps]],
+    ok.
