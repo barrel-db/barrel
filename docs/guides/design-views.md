@@ -260,7 +260,8 @@ Install a higher version. A view whose selector, keys, value, reducer, map or ma
 - Designs are stored as local documents of the database: they are part of its backups and are never replicated. Install them on each node that serves the views, or publish them.
 - Each index directory is marked with its database and instance; cleanup removes only those. Databases are found by polling the open ones every second (`discover_ms`), so a database that receives its first design is followed without a call.
 - Designs installed by the previous release keep working unchanged: they are normalized again when read, so reinstalling the same manifest answers `unchanged` and keeps its signature.
-- A map that fails on a document (trap, fuel, deadline, a limit) removes that document's rows and counts in `errors` until the document or the design changes.
+- A map that fails on a document (a trap, fuel, a limit) removes that document's rows and counts in `errors` until the document or the design changes.
+- A call that runs past `timeout_ms` is not the document's fault, since fuel bounds its work: the view applies nothing from that batch and retries it after a pause that doubles up to 5 seconds, and `status/2` reports `stalled => #{id, attempts, generation}` until it passes. Raise `timeout_ms` if a document needs longer.
 - Keys sort null, false, true, integers, texts, arrays; texts by their UTF-8 bytes, not a locale collation.
 - An expired document leaves rows and totals as soon as it expires, before any TTL sweep.
 - A view of an encrypted database stores its rows encrypted with the database key. A database deleted and recreated under the same name, restored or branched starts from an empty index.

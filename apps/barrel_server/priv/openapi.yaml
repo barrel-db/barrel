@@ -2050,7 +2050,7 @@ paths:
     get:
       tags: [Designs]
       summary: View status
-      description: Generation, build status, checkpoint, errors and guest counters. Needs `read`.
+      description: Generation, build status, checkpoint, errors, a batch held by a guest call past its deadline (`stalled`) and guest counters. Needs `read`.
       responses:
         '200':
           description: The status.
