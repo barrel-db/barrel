@@ -83,11 +83,15 @@ peers(Config) -> persistent_term:get({?MODULE, ?config(carrier, Config)}).
 
 peer(Config, Label) -> maps:get(Label, peers(Config)).
 
-%% A restarted peer replaces the old one for the following cases.
+%% A restarted peer replaces the old one for the following cases. It is
+%% handed back once it reaches every other peer again, so no replication
+%% starts before its distribution connections are up.
 restart(Config, Label) ->
     All = peers(Config),
     New = barrel_design_peer:restart(maps:get(Label, All), All),
     persistent_term:put({?MODULE, ?config(carrier, Config)}, All#{Label => New}),
+    [ok = until(fun() -> on(New, net_adm, ping, [barrel_design_peer:node(P)]) =:= pong end)
+     || {L, P} <- maps:to_list(All), L =/= Label],
     New.
 
 on(P, M, F, A) -> barrel_design_peer:call(P, M, F, A).
@@ -299,6 +303,7 @@ pull_into(R, P, SrcDb, Db) ->
     ok = until(fun() ->
         case on(R, barrel_rep_tasks, get_task, [Task]) of
             {ok, #{status := completed}} -> true;
+            {ok, #{status := failed} = T} -> error({pull_failed, T});
             _ -> false
         end
     end).

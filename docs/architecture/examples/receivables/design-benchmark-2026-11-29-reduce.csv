@@ -1,0 +1,4 @@
+trial,docs,groups,sum_group_p50_us,sum_group_p95_us,wasm_group_p50_us,wasm_group_p95_us,sum_total_p95_us,wasm_total_p95_us,guest_calls_per_group_read,samples
+1,5000,64,9795,39478,31193,45533,44635,51600,64,50
+2,5000,64,34383,45144,24240,71129,96609,194277,64,50
+3,5000,64,32352,48027,28162,58004,43213,50532,64,50

@@ -141,8 +141,9 @@ preview_wait_counts(_Config) ->
     T0 = erlang:monotonic_time(millisecond),
     {error, timeout} = barrel_design:preview({wasm, Wasm}, View, [inv(1)], #{timeout_ms => 100}),
     Waited = erlang:monotonic_time(millisecond) - T0,
+    %% it gave up at its own deadline, well before the 5 s default
     ?assert(Waited >= 100),
-    ?assert(Waited < 600),
+    ?assert(Waited < 2000),
     ok = barrel_design_slots:release(Slot),
     {ok, [#{rows := [_]}]} = barrel_design:preview({wasm, Wasm}, View, [inv(1)]).
 

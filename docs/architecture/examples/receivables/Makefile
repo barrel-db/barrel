@@ -41,12 +41,15 @@ design-run: design-prepare
 	ERL_LIBS="$(DESIGN_LIBS)" erl -noshell -pa _build -s receivables_design run -s init stop
 
 # One fresh VM per trial and mode, the mode order rotated across trials,
-# then the two-tenant and limits runs of the trial.
+# then the two-tenant, limits and cold runs, node_jobs 1 and 2 (their
+# order rotated too) and the read-time reducer.
 design-bench: design-prepare
 	erlc -Werror -o _build $(BENCH)/barrel_design_bench.erl
 	@ERL_LIBS="$(DESIGN_LIBS)" erl -noshell -pa _build -s barrel_design_bench header -s init stop
 	@set -e; trial=0; for order in 'off native wasm fanout' 'native wasm fanout off' 'wasm fanout off native'; do \
-	  trial=$$((trial + 1)); for mode in $$order tenants limits cold; do \
+	  trial=$$((trial + 1)); \
+	  case $$trial in 2) slots='slots2 slots1';; *) slots='slots1 slots2';; esac; \
+	  for mode in $$order tenants limits cold $$slots wasm_reduce; do \
 	    ERL_LIBS="$(DESIGN_LIBS)" erl +S 2:2 -noshell -pa _build \
 	      -s barrel_design_bench run -s init stop -extra "$$trial" "$$mode"; \
 	  done; \
