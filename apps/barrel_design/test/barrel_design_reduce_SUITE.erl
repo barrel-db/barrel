@@ -282,27 +282,30 @@ fold(Db, Bql, Opts, Fun, Acc) ->
 one_deadline_per_fold(Config) ->
     Db = ?config(db, Config),
     ok = seed(Db, [sale(I) || I <- lists:seq(1, 300)]),
-    ok = install(Config, 1, (sum_view())#{limits => #{read_timeout_ms => 100}}),
+    %% a budget a loaded machine meets for one page, outlived by the callback
+    ok = install(Config, 1, (sum_view())#{limits => #{read_timeout_ms => 1000}}),
     {timeout, Seen, #{continuation := C}} = fold(Db, rows_bql(), #{chunk_size => 50},
-        fun(_, N) when N =:= 49 -> timer:sleep(150), {ok, N + 1};
+        fun(_, N) when N =:= 49 -> timer:sleep(1100), {ok, N + 1};
            (_, N) -> {ok, N + 1} end, 0),
     ?assertEqual(50, Seen),
-    {ok, Rest, _} = barrel_docdb:query(Db, rows_bql(), #{continuation => C, chunk_size => 1000}),
+    {ok, Rest, _} = barrel_docdb:query(Db, rows_bql(), #{continuation => C, chunk_size => 1000,
+                                                         timeout_ms => 30000}),
     ?assertEqual(250, length(Rest)).
 
-%% A retry with only the returned token completes the read: each call has
-%% its own budget, and no row comes twice.
+%% A retry with only the returned token completes the read: the token
+%% carries no deadline (the first call's is long past), the retry gets
+%% the view's own, and no row comes twice.
 fresh_budget_on_resume(Config) ->
     Db = ?config(db, Config),
     ok = seed(Db, [sale(I) || I <- lists:seq(1, 200)]),
-    ok = install(Config, 1, (sum_view())#{limits => #{read_timeout_ms => 100}}),
+    ok = install(Config, 1, sum_view()),
     {ok, All, _} = barrel_docdb:query(Db, rows_bql(), #{chunk_size => 1000}),
-    {timeout, Part, #{continuation := C}} = fold(Db, rows_bql(), #{chunk_size => 40},
-        fun(R, Acc) when length(Acc) =:= 30 -> timer:sleep(150), {ok, [R | Acc]};
+    {timeout, Part, #{continuation := C}} = fold(Db, rows_bql(), #{chunk_size => 40,
+                                                                   timeout_ms => 1000},
+        fun(R, Acc) when length(Acc) =:= 30 -> timer:sleep(1100), {ok, [R | Acc]};
            (R, Acc) -> {ok, [R | Acc]} end, []),
-    timer:sleep(150),
     {ok, Rest, _} = fold(Db, rows_bql(), #{chunk_size => 40, continuation => C},
-                                      fun(R, Acc) -> {ok, [R | Acc]} end, []),
+                         fun(R, Acc) -> {ok, [R | Acc]} end, []),
     ?assertEqual(All, lists:reverse(Part) ++ lists:reverse(Rest)).
 
 %% `stop' after row 10, then a write into the unread part of the page:

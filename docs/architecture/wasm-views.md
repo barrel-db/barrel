@@ -223,14 +223,14 @@ On 27 November 2026, the finite-fuel Zig map backfilled **3,076–4,456 source i
 
 | Measurement | Views disabled | Native Erlang | Zig/Wasm, finite fuel |
 |---|---:|---:|---:|
-| Initial backfill, source documents/s | — | 6,365–7,421 | 3,076–4,456 |
-| Initial backfill, emitted rows/s | — | 5,092–5,937 | 2,461–3,565 |
+| Initial backfill, source documents/s | n/a | 6,365–7,421 | 3,076–4,456 |
+| Initial backfill, emitted rows/s | n/a | 5,092–5,937 | 2,461–3,565 |
 | Foreground write p95, µs | 160–169 | 203–282 | 198–217 |
 | Foreground write p99, µs | 200–211 | 294–592 | 253–327 |
-| Catch-up after the write burst, ms | — | 37.9–57.5 | 137.6–155.0 |
-| Warm category query p95, µs | — | 125–474 | 122–401 |
-| Warm category query p99, µs | — | 161–663 | 173–458 |
-| Already-current refresh p95, µs | — | 7–30 | 14–19 |
+| Catch-up after the write burst, ms | n/a | 37.9–57.5 | 137.6–155.0 |
+| Warm category query p95, µs | n/a | 125–474 | 122–401 |
+| Warm category query p99, µs | n/a | 161–663 | 173–458 |
+| Already-current refresh p95, µs | n/a | 7–30 | 14–19 |
 
 **Workload.** Each run seeded 1,000 invoices, then timed 1,000 more individual source writes from one producer. Every fifth invoice was paid. In the two indexed modes each phase yielded 800 rows distributed across 64 customers. The backfill timer started with worker creation after seeding and stopped when a passive wait observed the seed checkpoint. The catch-up timer started when the live write loop returned and included capturing and waiting for its fixed source checkpoint. The indexer polled every 25 ms when idle and processed batches of 32. Source and view used separate Barrel/RocksDB databases with default writes (`sync => false`). The disabled case measured the same source writes. [Indexer](examples/receivables/receivables_index.erl) · [Shared selector and row writer](examples/receivables/receivables.erl#L101)
 
@@ -256,7 +256,7 @@ The first release follows the delivery plan's first three steps on branch `feat/
 - **Failed maps.** A map that fails on a revision (trap, fuel, deadline, a row or size limit) removes the document's previous rows and records the error with its revision and class; `status/2` counts them, and a corrected revision or design indexes again. Timeouts and dead jobs are retried twice first.
 - **Deadline.** The default per-document deadline is 1,000 ms, not the prototype's 100 ms. Fuel already bounds the work; under CPU saturation a 100 ms deadline failed healthy maps in the tests.
 - **Keys.** Version 1 orders null, false, true, signed 64-bit integers, UTF-8 texts in byte order and arrays, each self-delimiting; floats are not keys. Golden vectors fix the bytes. [Key encoding](../../apps/barrel_design/src/barrel_design_key.erl) · [Vectors](../../apps/barrel_design/test/barrel_design_key_tests.erl)
-- **Pages and totals.** A continuation is bound to its generation and returns `stale_cursor` after a switch. Grouped totals fold at most `max_scan` rows per call and carry a partial group in the continuation, so a large category is totalled exactly across calls. A total over no rows returns no row, as in CouchDB.
+- **Pages and totals.** Grouped totals fold at most `max_scan` rows per call and carry a partial group in the continuation, so a large category is totalled exactly across calls. A total over no rows returns no row, as in CouchDB. Since the follow-up below, pages of one read share a pinned snapshot.
 - **Rebuilds.** A new generation builds while the current one keeps following the feed; one batch switches them. A rebuild also starts when an indexer resumes from a checkpoint older than the database's tombstone purge window.
 - **Identity.** The store directory is named by the database instance id, so a recreation, restore or branch starts empty. A restored or branched database with designs in its catalog is attached on first use.
 - **Guests.** Finite-fuel calls run in the interpreter; no generated BEAM code is used, and the measurements below record zero compiled entries.
@@ -264,7 +264,61 @@ The first release follows the delivery plan's first three steps on branch `feat/
 
 **Correctness tests.** 50 common test cases and 62 unit tests run on every change; the 48 cases of the first release were also run three times under full CPU saturation of all 14 cores without a failure. They cover the prompt's receivables sequence (with the Zig guest and the native projection, and again through BQL), indexing without readers, repeated keys, moves between categories, TTL before and after a sweep, bulk, replicated and winner changes, writes during a backfill, native and WAT maps agreeing, failed maps, caption and selector edits, an upgrade with readers paging through it, crashes just before and after a publication batch, an application restart, a same-name recreation, a restore and a branch, concurrent refreshes, a fixed refresh target, one caller timing out, guest limits, module admission, and a view installed from WAT matching its binary twin. Each recovered index is compared with a clean recomputation. [Tests](../../apps/barrel_design/test)
 
-**Not in this release.** Replicating designs between nodes; HTTP routes to install designs and read status (views are readable over HTTP through the BQL query route; `install/3` already takes WAT text, so such a route needs no tool on the server); Rust bindings; Wasm reduce and rereduce; document-level read rules; a first-use indexing policy; a hard node memory ceiling or per-tenant OS isolation; the compiled tier.
+**Follow-up tests.** With the follow-up, barrel_design runs 157 common test cases and 75 unit tests. They add the storage reservation in both startup orders and after a registry restart, pinned cursors across moves and a generation switch, slot release on cancellation and the four-caller budget, dormant views, reducers and their bounds, deadlines and resumption at the first undelivered row through BQL, preview of every design shape, a reopen of data written by the first release, Rust guests matching the Zig one, and publication on peer nodes over TCP and QUIC distribution: trust and policy, conflicts in opposite arrival orders, withdrawals against restarted and fresh receivers, interrupted decisions and publishes, and revocation during a read. barrel_docdb adds the path registry and source deadline suites; barrel_server the design routes and the write guard over REST, the replication wire, `_bulk_docs` and MCP.
+
+**What the first release left open, and where it stands.**
+
+| Item | Disposition |
+|---|---|
+| Replicating designs | done: signed publication, admitted per node ([Publication](#publication)) |
+| HTTP routes to install and read | done: `/db/:db/_design` ([REST guide](../guides/rest-server.md#designs-and-views)) |
+| Rust bindings | done: the `barrel-v1` crate ([Rust guests](../../apps/barrel_design/guests/rust/README.md)) |
+| Wasm reduce | done: computed at read time, bounded ([Reducers](#read-time-reducers)) |
+| First-use indexing | done: `build => on_first_read` |
+| Peer workers (OS-process isolation) | **deferred**. Needed when principals other than operators install Wasm, or for a hard memory ceiling. The node-wide cap below is the measured alternative, and Wasm installs stay with operators by default. |
+| Document-level read rules | **deferred**. Barrel has no document-level access control; a view is readable by principals who can read the whole database. |
+| Compiled tier | **excluded by design**. Generated code runs only with unlimited fuel; views need finite fuel. |
+| MCP management tools | **deferred**. MCP reads views through the BQL `view` source; management goes through HTTP. |
+
+### Follow-up release
+
+Nine further commits on the same branch close those items. Their contracts:
+
+- **Storage.** docdb decides every database path and every reserved path in one registry (`barrel_docdb_paths`): a database claims its resolved `data_dir/name` before touching a file, holds it through deletion, and a closed one with a remembered `data_dir`, a restore with `open => false` included, keeps it. A reservation overlapping a claim, a closed database or docdb's own directory is refused, and a claim overlapping a reservation too, in either order. After a restart of the registry, running databases claim again before any reservation is answered; barrel_design's reservation holder restarts its tree and reserves again, and a release can reserve the directory from startup (`reserved_paths`). Index directories carry a marker naming their database and instance, and cleanup removes only marked ones. [Registry](../../apps/barrel_docdb/src/barrel_docdb_paths.erl)
+- **Cursors.** A page with more to come pins its RocksDB snapshot in a cursor owned by the database's process. Tokens are deterministic CBOR signed with a per-node HMAC key and bound to the instance, view, generation and the options that select rows; timing and budget options stay out. A continuation is returned only when ahead of where its page started. [Cursors](../../apps/barrel_design/src/barrel_design_cursor.erl) · [Tokens](../../apps/barrel_design/src/barrel_design_token.erl)
+- **Deadlines.** Each public call fixes one deadline at entry (the caller's, else the view's `read_timeout_ms`); its freshness wait, slot waits, scan, guest calls and every BQL page share it, and a token carries none. A BQL fold resumes at the first row it did not deliver, telling `stop` (the row was used) from `stop_before` (it was not), from a page start that replays under the snapshot; only plans that stream return a continuation.
+- **Guest budget.** Every guest job runs under a slot bound to the job process: a cancelled caller's job is killed, and its slot freed only when the job is gone. `node_jobs` defaults to half the schedulers. [Slots](../../apps/barrel_design/src/barrel_design_slots.erl)
+- **Install inputs.** Sizes are checked before anything is encoded or hashed (16 modules, 4 MiB each, 16 MiB in all, a 256 KiB manifest), and the HTTP install route caps its body, in the signed-request middleware too. Over HTTP, installing Wasm is an operator act unless the server lets database admins.
+- **Upgrade.** Data written by the first release opens unchanged: stored designs are normalized again on read (normalization is idempotent), the signature keeps its first-release form for the fields that existed then, a view state without `started` counts as started, and the current instance directory gets its marker. A fixture made by that release checks it. [Upgrade suite](../../apps/barrel_design/test/barrel_design_upgrade_SUITE.erl)
+
+### Read-time reducers
+
+A view's `reduce` may name a Wasm export, in the map's module or another. One binary may serve both roles: every instance binds the four imports, and each call fixes its role, so a map calling `input` or `output`, or a reducer calling `field` or `emit`, traps. The reducer export takes `rereduce` (`i32`), reads a CBOR array with `input` and calls `output` exactly once.
+
+| Bound | Value |
+|---|---|
+| Leaf call | 1 to `max_reduce_values` values within `max_reduce_bytes` |
+| Rereduce call | 2 to `max_reduce_values` partials within `max_reduce_bytes` |
+| Values and partials | at most `max_value_bytes`; native values feeding a Wasm reducer included |
+| Rule checked at install | `max_reduce_bytes >= 2 * max_value_bytes + 16`, so two partials always fit |
+| State of one read | one open group: its leaf buffer and pending partials (2 × `max_reduce_bytes`), one carried partial, the page's finished groups |
+| State in a token | the position and at most one partial (4 KiB at most; tokens are capped at 8 KiB) |
+| Guest calls per request | at most 2 × `max_scan` |
+| Empty input | never: a group exists only with a live row |
+
+A scan stop inside a group combines everything into one partial and resumes after the last row scanned. A deadline stop makes no guest call: it carries the last combined partial and the key it covers up to, and the rows after it are scanned again. A request that finishes no group and carries nothing returns no continuation. [Reducer state](../../apps/barrel_design/src/barrel_design_reduce.erl)
+
+### Publication
+
+A publication or withdrawal is a signed statement, written once as its own document.
+
+- **Payload:** a CBOR map in deterministic encoding (RFC 8949 section 4.2.1) with text keys `ctx` (`barrel_design/statement/v1`), `action` (`publish` or `withdraw`), `name`, `version` (1 to 2^63 - 1), `db` (the publishing database), `manifest` (32-byte SHA-256 of the manifest's canonical form, null for a withdrawal), `modules` (sorted 32-byte digests, empty for a withdrawal) and `key_id`.
+- **Signature:** Ed25519 (RFC 8032, pure) over the payload. Signing the same payload twice gives the same bytes, so a retry writes the same document.
+- **Document:** id `barrel_design:<name>:<version>:<action>:<hex SHA-256 of the payload>`; the body holds the payload fields as JSON values (digests in lowercase hex), the manifest's JSON form for a publication and the signature in hex; module bytes are attachments named `sha256-<hex>`.
+- **Admission:** the rebuilt payload must hash to the id; the signature must verify under a trusted `key_id`; the manifest must normalize to the statement's name and version, hash to its digest and run exactly its modules; every attachment must be present and match its name.
+- **Test vector:** RFC 8032 test key 1 with one publication and one withdrawal, their payloads, digests, signatures and ids. [statement_v1.json](../../apps/barrel_design/test/vectors/statement_v1.json)
+
+Each node keeps one record per name, written with `sync`: the design or none, its origin (local or published), the accepted mark `(version, action, manifest digest)` and the provenance (statement, key, source database). That write is the commit point; starting or stopping views, dropping rows and releasing modules follow it and are finished at the next start if interrupted, from the persisted index state. Statements rank by `(version, action)`, publish before conflict before withdraw at one version. A name follows the maximum of its mark and every trusted, valid statement received so far, so it never goes back. Two trusted publications of one version with different manifests make it `conflict(N)`, the same on every node whatever the arrival order, until a statement ranks above N. Overwriting a statement removes its signed body exactly as deleting it does. [Statements](../../apps/barrel_design/src/barrel_design_statement.erl) · [Decision](../../apps/barrel_design/src/barrel_design_publish.erl)
 
 **Later extensions.** BQL scalar or projection functions are the next candidate: they reuse the runner, admission and limits as they stand, applied to rows an index has already narrowed. Record-mode text extraction reuses them the same way. Notes-style folders need only membership rows per folder and document. Agents need a write-authorization policy and a durable event per transition. Export transforms need a checkpoint per transform version. Forms are client metadata a later design version can carry. Each is outside this release. [Candidates](#other-end-user-extensions)
 
@@ -302,6 +356,33 @@ On 28 November 2026, with erlang_wasm 0.13.0, the public paths backfilled **11,8
 
 **What this supports.** On this machine one view keeps up with a 500 writes/s mixed stream with ample room: the Zig view indexes about 7,000 documents/s and the native one about 12,000–13,000/s, so at that rate a single Zig view has about 14 times headroom and a native one 24–27 times, and the same budget divides between views of one database. The foreground cost is small at p95 (tens of µs per write) but shows at p99 under sustained load, and a second database's Wasm backfill raised its neighbour's write p99 2.5 to 13 times in this run. A view's rows took under 6% of the source database's bytes. Deployment objectives (peak write rate per database, views per database, latency objectives, memory per node) are not set; until they are, this is the measured envelope, and the open decision is how many views per database and what backfill share a node accepts before guest jobs need a separate OS process with its own CPU and memory limits.
 
+### Follow-up run, 29 November
+
+The same harness on the follow-up's code, Erlang/OTP 29.1.3 (ERTS 17.1.2), same machine and `+S 2:2`, with two modes added. Other Erlang nodes ran on the host during the run, and trial 2 was slow throughout: with views disabled its sustained-write p95 was 5.6 ms, against 0.44 and 0.55 ms in trials 1 and 3. Every row and total still matched a clean computation. [Views](examples/receivables/design-benchmark-2026-11-29-views.csv) · [Tenants](examples/receivables/design-benchmark-2026-11-29-tenants.csv) · [Limits](examples/receivables/design-benchmark-2026-11-29-limits.csv) · [Cold](examples/receivables/design-benchmark-2026-11-29-cold.csv)
+
+- **Backfill:** native 9,677–11,717 invoices/s, Zig 4,365–6,421/s, WAT fan-out 4,106–7,880/s, below the 28 November ranges on the same paths; one view runs one batch at a time, so the new `node_jobs` default does not limit it.
+- **Lag to a fixed write at 500 writes/s, p95:** native 11–20 ms, Zig 25–65 ms.
+- **Reads:** zero guest calls for `_sum` reads; one module load per Wasm run; no generated code.
+- **Limits:** a 20 ms deadline stopped a looping guest in 20.9–21.2 ms; recovery after a crash took 170–192 ms and was valid in every trial.
+
+**Guest slots.** Two databases backfilled 3,000 invoices each through the Zig view while a third took a write every 5 ms. The slot manager's high-water marks equalled `node_jobs` in every trial, and the `node_jobs=2` runs reached two guest jobs at once. With two schedulers, a second slot raised throughput a little in two trials and the foreground p95 in two. Half the schedulers, the new default, keeps the foreground quieter on a small node. [Slots CSV](examples/receivables/design-benchmark-2026-11-29-slots.csv)
+
+| Trial | `node_jobs` | Peak running jobs | Backfill a / b, docs/s | Foreground write p50 / p95 / p99, µs |
+|---|---:|---:|---|---|
+| 1 | 1 | 1 | 5,094 / 4,926 | 278 / 2,875 / 12,893 |
+| 1 | 2 | 2 | 5,230 / 4,346 | 538 / 3,602 / 21,099 |
+| 2 | 2 | 2 | 8,463 / 7,445 | 284 / 673 / 710 |
+| 2 | 1 | 1 | 8,602 / 5,856 | 255 / 398 / 694 |
+| 3 | 1 | 1 | 6,911 / 6,333 | 229 / 325 / 761 |
+| 3 | 2 | 2 | 7,995 / 7,507 | 314 / 3,887 / 5,719 |
+
+**Read-time reducer.** 5,000 invoices (4,000 open, 64 customers) totalled per customer by `_sum` and by the WAT sum reducer of `reducers.wat`, over the same native rows: the totals were equal. A grouped read made 64 guest calls, one leaf per group, as each group fits one batch. [Reduce CSV](examples/receivables/design-benchmark-2026-11-29-reduce.csv)
+
+| Read | `_sum` p50 / p95, ms | Wasm reducer p50 / p95, ms |
+|---|---|---|
+| 64 groups | 9.8–34.4 / 39.5–48.0 | 24.2–31.2 / 45.5–71.1 |
+| One total | n/a / 43.2–96.6 | n/a / 50.5–194.3 |
+
 ## Other end user extensions
 
 | Priority | Extension | Contract and integration cost |
@@ -315,7 +396,7 @@ On 28 November 2026, with erlang_wasm 0.13.0, the public paths backfilled **11,8
 
 ## Delivery plan and acceptance criteria
 
-Steps 1 and 2 are done and step 3 is measured; step 4 remains, apart from exercising the WAT and Zig examples through the public API. [Implementation](#implementation) · [Measured public paths](#measured-public-paths)
+Steps 1 and 2 are done, step 3 is measured, and step 4 is done but for the compiled tier, which views exclude, and the deferred items above. [Implementation](#implementation) · [Measured public paths](#measured-public-paths)
 
 1. **Prove the runtime on the supported build.** Add the opt-in OTP 29 profile, manifest validation, module ownership, two imports and bounded worker. Compare native Erlang and Wasm maps over identical input, with fresh instances and production limits. Gate on equal results, zero redundant module loads in the hot path, discarded partial emissions on failure and released worker resources.
 2. **Ship one automatically maintained, categorized view.** Implement the source snapshot reader, encrypted side index, forward/reverse rows, checkpoint, incremental refresh, rebuild, range queries and status. Install the design over existing invoices, then write and delete documents while there are no readers. Require the worker to catch up independently and to resume from its durable checkpoint after restart. Test an immediate read, a deadline-bounded read for a payment and concurrent explicit refreshes after an import. Repeating a refresh at the same checkpoint should run zero guest maps. Require native projection and an equivalent WAT map to yield the same rows, category prefix reads and subtotals as documents enter, leave or move categories. Verify that a caption edit reuses the index and a selector edit rebuilds it. Compare incremental results with a clean recomputation after repeated keys, deletes, TTL, bulk and replicated writes, winner changes, checkpoint replay, branch/PITR and a same-name database recreation.

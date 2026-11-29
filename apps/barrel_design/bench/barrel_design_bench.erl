@@ -6,13 +6,17 @@
 %% projection of the receivables view), `wasm' (the Zig guest), `fanout'
 %% (a WAT guest emitting one row per invoice line), `tenants' (a light
 %% database's latencies while another backfills a Wasm view), `limits'
-%% (time to stop a runaway guest, recovery after a crash) and `cold'
-%% (first engine load of the guest, warm cost of one fresh-instance map).
+%% (time to stop a runaway guest, recovery after a crash), `cold'
+%% (first engine load of the guest, warm cost of one fresh-instance map),
+%% `slots1' and `slots2' (two databases backfilling the Zig view beside a
+%% foreground writer, under node_jobs 1 and 2) and `wasm_reduce'
+%% (grouped reads with a WAT sum reducer against `_sum').
 %%
 %% Rows are checked against the expected rows and totals before any
 %% timing is reported. Times are microseconds unless the column says
 %% otherwise. Results append to CSV files in $BENCH_OUT (default
-%% _build/bench): views.csv, tenants.csv, limits.csv, cold.csv.
+%% _build/bench): views.csv, tenants.csv, limits.csv, cold.csv,
+%% slots.csv, reduce.csv.
 -module(barrel_design_bench).
 -export([header/0, run/0]).
 
@@ -40,14 +44,21 @@
         "pages_after,recovery_docs,docs_before_crash,recovery_ms,recovery_valid").
 -define(COLD_COLS, "trial,module_bytes,first_load_us,warm_map_p50_us,warm_map_p95_us,"
         "warm_map_p99_us,batches,batch_docs,wat_bytes,wat_encode_first_us,wat_encode_p50_us").
+-define(SLOTS_COLS, "trial,node_jobs,peak_slots,peak_running,sampled_max_held,"
+        "sampled_max_running,a_backfill_docs_per_s,b_backfill_docs_per_s,fg_write_p50_us,"
+        "fg_write_p95_us,fg_write_p99_us,fg_samples").
+-define(REDUCE_COLS, "trial,docs,groups,sum_group_p50_us,sum_group_p95_us,wasm_group_p50_us,"
+        "wasm_group_p95_us,sum_total_p95_us,wasm_total_p95_us,guest_calls_per_group_read,"
+        "samples").
+-define(R_SELECT, <<"SELECT * FROM db WHERE type = 'invoice' AND status = 'open'">>).
 
 header() ->
     Out = out_dir(),
     ok = filelib:ensure_path(Out),
     [ok = file:write_file(filename:join(Out, F), [H, $\n]) || {F, H} <-
         [{"views.csv", ?VIEWS_COLS}, {"tenants.csv", ?TENANT_COLS}, {"limits.csv", ?LIMIT_COLS},
-         {"cold.csv", ?COLD_COLS}]],
-    io:format("writing ~s/{views,tenants,limits,cold}.csv~n", [Out]).
+         {"cold.csv", ?COLD_COLS}, {"slots.csv", ?SLOTS_COLS}, {"reduce.csv", ?REDUCE_COLS}]],
+    io:format("writing ~s/{views,tenants,limits,cold,slots,reduce}.csv~n", [Out]).
 
 out_dir() -> os:getenv("BENCH_OUT", filename:absname("_build/bench")).
 
@@ -62,6 +73,11 @@ run() ->
         ok = application:set_env(barrel_docdb, data_dir, filename:join(Dir, "docdb")),
         ok = application:load(barrel_design),
         ok = application:set_env(barrel_design, data_dir, filename:join(Dir, "design")),
+        case Mode of
+            slots1 -> ok = application:set_env(barrel_design, node_jobs, 1);
+            slots2 -> ok = application:set_env(barrel_design, node_jobs, 2);
+            _ -> ok
+        end,
         {ok, _} = application:ensure_all_started(barrel_design),
         Sampler = start_sampler(),
         try
@@ -69,6 +85,9 @@ run() ->
                 tenants -> {"tenants.csv", tenants(Trial)};
                 limits -> {"limits.csv", limits(Trial)};
                 cold -> {"cold.csv", cold(Trial)};
+                slots1 -> {"slots.csv", slots(Trial, 1)};
+                slots2 -> {"slots.csv", slots(Trial, 2)};
+                wasm_reduce -> {"reduce.csv", wasm_reduce(Trial)};
                 _ -> {"views.csv", views(Trial, Mode, Sampler, Dir)}
             end,
             {File, Fields} = Row,
@@ -364,6 +383,110 @@ tenant_b(B, View, Base) ->
         R = timed(fun() -> {ok, _, _} = barrel_design:query(B, View, drill(native, <<"3">>)) end),
         {W, R}
     end || I <- lists:seq(1, 300)]).
+
+%%====================================================================
+%% Guest slots
+%%====================================================================
+
+%% Two databases backfill the Zig view at once while a third takes
+%% writes; the slot manager's high-water marks and samples show how many
+%% guest jobs really ran together. A node_jobs=2 trial that never ran two
+%% fails, so a published comparison always had two.
+slots(Trial, Jobs) ->
+    Dbs = [<<"slots_a">>, <<"slots_b">>],
+    Fg = <<"slots_fg">>,
+    N = 3 * ?PHASE,
+    [begin
+         {ok, _} = barrel_docdb:create_db(Db),
+         [{ok, _} | _] = lists:append([barrel_docdb:put_docs(Db, C) ||
+                                       C <- chunks([invoice(I) || I <- lists:seq(1, N)], 200)])
+     end || Db <- Dbs],
+    {ok, _} = barrel_docdb:create_db(Fg),
+    View = {<<"bench">>, <<"open_by_customer">>},
+    ok = barrel_design_slots:reset_peaks(),
+    Self = self(),
+    Sampler = spawn_link(fun() -> Self ! {slot_samples, slot_sample(0, 0)} end),
+    T0 = now_us(),
+    Waiters = [begin
+        {ok, Seeded} = barrel_docdb:db_observed_version(Db),
+        {ok, _} = install(Db, wasm),
+        spawn_link(fun() ->
+            {ok, _, _} = barrel_design:query(Db, View, #{limit => 1, reduce => false,
+                freshness => {wait_for, Seeded}, timeout_ms => 600000}),
+            Self ! {backfilled, Db, now_us() - T0}
+        end)
+    end || Db <- Dbs],
+    Writes = fg_writes(Fg, 1, Dbs, []),
+    Done = maps:from_list([receive {backfilled, Db, Us} -> {Db, Us} end || Db <- Dbs]),
+    Sampler ! stop,
+    {Held, Running} = receive {slot_samples, S} -> S end,
+    _ = Waiters,
+    #{peak_used := PeakUsed, peak_running := PeakRunning} = barrel_design_slots:info(),
+    case {Jobs, PeakRunning} of
+        {2, P} when P < 2 -> error({two_jobs_not_reached, P});
+        _ -> ok
+    end,
+    Rate = fun(Db) -> round(N / (maps:get(Db, Done) / 1000000)) end,
+    [Trial, Jobs, PeakUsed, PeakRunning, Held, Running, Rate(<<"slots_a">>), Rate(<<"slots_b">>)]
+        ++ pcts(Writes) ++ [length(Writes)].
+
+%% One foreground write every 5 ms until both backfills are done.
+fg_writes(Fg, I, Dbs, Acc) ->
+    receive
+        {backfilled, _, _} = M -> self() ! M, Acc
+    after 0 ->
+        W = timed(fun() -> {ok, _} = barrel_docdb:put_doc(Fg, invoice(I)) end),
+        timer:sleep(5),
+        fg_writes(Fg, I + 1, Dbs, [W | Acc])
+    end.
+
+slot_sample(Held, Running) ->
+    receive stop -> {Held, Running}
+    after 2 ->
+        #{node := H, running := R} = barrel_design_slots:info(),
+        slot_sample(max(Held, H), max(Running, R))
+    end.
+
+%%====================================================================
+%% Read-time reducers
+%%====================================================================
+
+%% The same native rows totalled by `_sum' and by a WAT sum reducer:
+%% grouped reads by customer and full totals, checked equal.
+wasm_reduce(Trial) ->
+    Db = <<"reduce">>,
+    N = 5 * ?PHASE,
+    {ok, _} = barrel_docdb:create_db(Db),
+    [{ok, _} | _] = lists:append([barrel_docdb:put_docs(Db, C) ||
+                                  C <- chunks([invoice(I) || I <- lists:seq(1, N)], 200)]),
+    {ok, Wat} = file:read_file(guest_path("reducers.wat")),
+    {ok, R, _} = barrel_design:module({wat, Wat}),
+    Base = #{select => ?R_SELECT,
+             key => [#{path => [<<"customer">>], type => text, category => true},
+                     #{path => [<<"due_on">>], type => text}],
+             value => #{sum => [<<"line_cents">>]}},
+    {ok, _} = barrel_design:install(Db, #{name => <<"bench">>, version => 1, views => #{
+        <<"sum">> => Base#{reduce => '_sum'},
+        <<"wasm">> => Base#{reduce => #{module => R, export => <<"reduce">>,
+                                        value => #{type => i64}}}}}, #{R => {wat, Wat}}),
+    Sum = {<<"bench">>, <<"sum">>},
+    Wasm = {<<"bench">>, <<"wasm">>},
+    [{ok, _} = barrel_design:refresh(Db, V, #{timeout_ms => 120000}) || V <- [Sum, Wasm]],
+    Grouped = #{group_level => 1, limit => 1000},
+    {ok, Groups, _} = barrel_design:query(Db, Sum, Grouped),
+    {ok, Groups, _} = barrel_design:query(Db, Wasm, Grouped),
+    {ok, Total, _} = barrel_design:query(Db, Sum, #{}),
+    {ok, Total, _} = barrel_design:query(Db, Wasm, #{}),
+    Time = fun(V, O) -> [timed(fun() -> {ok, _, _} = barrel_design:query(Db, V, O) end)
+                         || _ <- lists:seq(1, 50)] end,
+    SumG = Time(Sum, Grouped),
+    C0 = guest_calls(),
+    WasmG = Time(Wasm, Grouped),
+    Calls = (guest_calls() - C0) div 50,
+    SumT = Time(Sum, #{}),
+    WasmT = Time(Wasm, #{}),
+    [Trial, N, length(Groups), pct(50, SumG), pct(95, SumG), pct(50, WasmG), pct(95, WasmG),
+     pct(95, SumT), pct(95, WasmT), Calls, 50].
 
 %%====================================================================
 %% Limits and recovery

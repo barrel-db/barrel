@@ -1,0 +1,4 @@
+trial,b_write_p95_alone_us,b_write_p95_shared_us,b_write_p99_alone_us,b_write_p99_shared_us,b_read_p95_alone_us,b_read_p95_shared_us,b_read_p99_alone_us,b_read_p99_shared_us,b_samples,a_backfill_docs,a_backfill_us
+1,274,315,1512,1341,162,322,201,583,300,5000,447224
+2,290,314,402,4074,186,281,333,351,300,5000,462540
+3,246,397,392,3765,117,326,170,928,300,5000,453119

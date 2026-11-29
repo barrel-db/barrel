@@ -1,0 +1,4 @@
+trial,module_bytes,first_load_us,warm_map_p50_us,warm_map_p95_us,warm_map_p99_us,batches,batch_docs,wat_bytes,wat_encode_first_us,wat_encode_p50_us
+1,1382,6725,46.094,50.484,53.922,200,64,152,10859,28
+2,1382,6746,47.922,53.672,56.563,200,64,152,7457,26
+3,1382,6512,51.000,65.563,86.313,200,64,152,12910,29

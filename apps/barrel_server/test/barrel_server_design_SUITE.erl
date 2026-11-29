@@ -302,13 +302,13 @@ t_catalog_write_refused(Config) ->
 %% is read: the stream ends with an in-band deadline and a continuation,
 %% and a request carrying only that continuation completes the read.
 t_bql_deadline_resumes(Config) ->
-    {200, _} = install(Config, native(<<"h">>, #{<<"limits">> => #{<<"read_timeout_ms">> => 100}}), #{}),
+    {200, _} = install(Config, native(<<"h">>, #{<<"limits">> => #{<<"read_timeout_ms">> => 1000}}), #{}),
     ok = caught_up(Config, "h"),
     ok = meck:new(barrel_design_bql, [passthrough]),
     Calls = counters:new(1, []),
     ok = meck:expect(barrel_design_bql, run, fun(Db, A, Q, O) ->
         counters:add(Calls, 1, 1),
-        _ = counters:get(Calls, 1) =:= 2 andalso timer:sleep(200),
+        _ = counters:get(Calls, 1) =:= 2 andalso timer:sleep(1100),
         meck:passthrough([Db, A, Q, O])
     end),
     Q = <<"SELECT v.id FROM view('h', 'v') AS v">>,

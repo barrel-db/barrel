@@ -81,7 +81,7 @@ The native projection reads the key from `customer` and `due_on` and sums `line_
 
 ## Measure the public paths
 
-The benchmark runs the same invoices through barrel_design with views disabled, the native projection, the Zig guest and a WAT guest emitting one row per invoice line, three trials in a fresh VM each with the mode order rotated. Each trial also runs two databases side by side, and the limits and crash-recovery checks. Rows and totals are compared with a clean computation before a timing is kept. [Results](../../wasm-views.md#measured-public-paths) · [Harness](../../../../apps/barrel_design/bench/barrel_design_bench.erl)
+The benchmark runs the same invoices through barrel_design with views disabled, the native projection, the Zig guest and a WAT guest emitting one row per invoice line, three trials in a fresh VM each with the mode order rotated. Each trial also runs two databases side by side, the limits and crash-recovery checks, two databases backfilling the Zig view beside a foreground writer under `node_jobs` 1 and 2 (a run where the second never ran two guest jobs at once fails), and grouped reads with a WAT sum reducer against `_sum`. Rows and totals are compared with a clean computation before a timing is kept. [Results](../../wasm-views.md#measured-public-paths) · [Harness](../../../../apps/barrel_design/bench/barrel_design_bench.erl)
 
 ```sh
 make -C docs/architecture/examples/receivables design-bench

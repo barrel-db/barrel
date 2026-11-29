@@ -1,0 +1,7 @@
+trial,node_jobs,peak_slots,peak_running,sampled_max_held,sampled_max_running,a_backfill_docs_per_s,b_backfill_docs_per_s,fg_write_p50_us,fg_write_p95_us,fg_write_p99_us,fg_samples
+1,1,1,1,1,1,5094,4926,278,2875,12893,68
+1,2,2,2,2,2,5230,4346,538,3602,21099,55
+2,2,2,2,2,2,8463,7445,284,673,710,32
+2,1,1,1,1,1,8602,5856,255,398,694,36
+3,1,1,1,1,1,6911,6333,229,325,761,52
+3,2,2,2,2,2,7995,7507,314,3887,5719,39
