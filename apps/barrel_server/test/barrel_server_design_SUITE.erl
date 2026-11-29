@@ -220,6 +220,9 @@ t_rights(Config) ->
                            #{hex(?config(digest, Config)) => #{<<"wat">> => ?config(wat, Config)}}} end,
     {403, _} = jput(U("/_design/x"), bearer(R), Body(native(<<"x">>, #{}))),
     {200, _} = jput(U("/_design/x"), bearer(A), Body(native(<<"x">>, #{}))),
+    %% the first build runs in the background: a read right after the
+    %% install may still answer building
+    {200, _} = req(post, U("/_design/x/_view/v/_refresh?timeout_ms=10000"), bearer(R), <<>>),
     {200, _} = req(get, U("/_design/x/_view/v"), bearer(R), <<>>),
     {403, _} = req(post, U("/_design/x/_view/v/_rebuild"), bearer(R), <<>>),
     {403, #{<<"error">> := <<"wasm_install_not_allowed">>}} =
