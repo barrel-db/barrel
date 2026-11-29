@@ -15,7 +15,8 @@
     {env, [
         %% where derived view stores live, one directory per database
         {data_dir, "data/barrel_design"},
-        %% concurrent guest jobs: node-wide (0 = scheduler count) and per database
+        %% concurrent guest jobs: node-wide (0 = half the schedulers, at least 1)
+        %% and per database
         {node_jobs, 0},
         {db_jobs, 2},
         %% node page budget for guest memory; undefined keeps the engine's own
