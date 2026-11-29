@@ -119,9 +119,11 @@ no_maintenance_timers(Config) ->
     Db = ?config(db, Config),
     {ok, Pid} = barrel_docdb:open_db(Db),
     %% compaction/retention/ttl timers are not armed on a read-only db
+    %% (other references in the state, such as the path registry watch,
+    %% are monitors)
     State = sys:get_state(Pid),
-    Timers = [element(I, State) || I <- lists:seq(2, tuple_size(State)),
-                                   is_reference(element(I, State))],
+    Timers = [R || I <- lists:seq(2, tuple_size(State)), R <- [element(I, State)],
+                   is_reference(R), is_integer(erlang:read_timer(R))],
     ?assertEqual([], Timers).
 
 %% A directory copied under another name with an import sidecar reads

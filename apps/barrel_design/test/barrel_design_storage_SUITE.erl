@@ -8,7 +8,8 @@
 -export([colliding_names/1, sibling_database/1, refusals/1, root_inside_docdb/1,
          database_first/1, unmarked_survive_empty_catalog/1,
          unmarked_survive_other_instances/1, attached_without_call/1,
-         restart_resumes_by_discovery/1, registry_restart/1]).
+         restart_resumes_by_discovery/1, registry_restart/1,
+         reservation_replaced_at_boundary/1, store_opens_only_while_reserved/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -20,7 +21,8 @@
 all() ->
     [colliding_names, sibling_database, refusals, root_inside_docdb, database_first,
      unmarked_survive_empty_catalog, unmarked_survive_other_instances,
-     attached_without_call, restart_resumes_by_discovery, registry_restart].
+     attached_without_call, restart_resumes_by_discovery, registry_restart,
+     reservation_replaced_at_boundary, store_opens_only_while_reserved].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config, #{discover_ms => 100}),
@@ -237,3 +239,97 @@ registry_restart(Config) ->
                     5000),
     ok = wait_caught_up(<<"steady">>, ?V),
     ?assertEqual(10, total(<<"steady">>)).
+
+%% docdb's registry is replaced after it granted barrel_design's
+%% reservation and before the reservation returned to its owner. The
+%% owner watches the registry that granted it, so it stops, and its
+%% restart reserves the root again at the new registry.
+reservation_replaced_at_boundary(Config) ->
+    Root = ?config(root, Config),
+    ok = with_view(<<"bound">>, 3),
+    Self = self(),
+    Once = atomics:new(1, []),
+    ok = meck:new(barrel_docdb_paths_client, [passthrough]),
+    ok = meck:expect(barrel_docdb_paths_client, reserve_watched, fun(P, T) ->
+        R = meck:passthrough([P, T]),
+        case atomics:compare_exchange(Once, 1, 0, 1) of
+            ok ->
+                Self ! {granted, self(), whereis(barrel_docdb_paths)},
+                receive go -> ok end;
+            _ -> ok
+        end,
+        R
+    end),
+    exit(whereis(barrel_design_reservation), kill),
+    {Owner, Reg} = receive {granted, O, G} -> {O, G} after 10000 -> error(no_grant) end,
+    OwnerMon = erlang:monitor(process, Owner),
+    exit(Reg, kill),
+    ok = wait_until(fun() ->
+        R = whereis(barrel_docdb_paths), is_pid(R) andalso R =/= Reg
+    end, 5000),
+    Owner ! go,
+    receive {'DOWN', OwnerMon, process, Owner, _} -> ok
+    after 10000 -> error(owner_kept_a_lost_reservation)
+    end,
+    ok = wait_until(fun() ->
+        H = whereis(barrel_design_reservation),
+        is_pid(H) andalso H =/= Owner andalso barrel_docdb:path_reservation(Root) =:= {ok, H}
+    end, 10000),
+    meck:unload(barrel_docdb_paths_client),
+    {error, {reserved_path, _}} = barrel_docdb:create_db(<<"x">>, #{data_dir => Root}),
+    ok = wait_until(fun() -> barrel_design_dbs:lookup(<<"bound">>) =/= {error, not_found} end,
+                    5000),
+    ok = wait_caught_up(<<"bound">>, ?V),
+    ?assertEqual(6, total(<<"bound">>)).
+
+%% Across a registry restart, every store open follows, in the same
+%% process, a confirmation that the running registry holds the root for
+%% the running reservation owner, and every database process that opened
+%% a store under the old reservation is gone before the first new open.
+store_opens_only_while_reserved(_Config) ->
+    ok = with_view(<<"traced">>, 3),
+    {ok, #{pid := OldWorker}} = barrel_design_dbs:lookup(<<"traced">>),
+    OldOwner = whereis(barrel_design_reservation),
+    Self = self(),
+    Tracer = spawn_link(fun() -> collect(Self, []) end),
+    S = trace:session_create(design_opens, Tracer, []),
+    _ = trace:function(S, {barrel_design_reservation, held, 0}, [{'_', [], [{return_trace}]}],
+                       [local]),
+    _ = trace:function(S, {barrel_design_store, open, 2}, true, [local]),
+    _ = trace:process(S, all, true, [call, monotonic_timestamp]),
+    _ = trace:process(S, OldWorker, true, [procs, monotonic_timestamp]),
+    _ = trace:process(S, OldOwner, true, [procs, monotonic_timestamp]),
+    Reg = whereis(barrel_docdb_paths),
+    exit(Reg, kill),
+    ok = wait_until(fun() ->
+        H = whereis(barrel_design_reservation),
+        is_pid(H) andalso H =/= OldOwner
+    end, 10000),
+    ok = wait_until(fun() ->
+        case barrel_design_dbs:lookup(<<"traced">>) of
+            {ok, #{pid := P}} -> P =/= OldWorker;
+            _ -> false
+        end
+    end, 10000),
+    ok = wait_caught_up(<<"traced">>, ?V),
+    _ = trace:session_destroy(S),
+    Tracer ! {done, Self},
+    Events = receive {events, E} -> E after 5000 -> error(no_events) end,
+    Opens = [{P, T} || {trace_ts, P, call, {barrel_design_store, open, _}, T} <- Events],
+    ?assertNotEqual([], Opens),
+    lists:foreach(fun({P, T}) ->
+        Held = [R || {trace_ts, P0, return_from, {barrel_design_reservation, held, 0}, R, T0}
+                         <- Events, P0 =:= P, T0 < T],
+        ?assertMatch([_ | _], Held),
+        ?assertEqual(true, lists:last(Held))
+    end, Opens),
+    [OldExit] = [T || {trace_ts, P, exit, _, T} <- Events, P =:= OldWorker],
+    [OwnerExit] = [T || {trace_ts, P, exit, _, T} <- Events, P =:= OldOwner],
+    ?assert(lists:all(fun({_, T}) -> T > OldExit andalso T > OwnerExit end, Opens)),
+    ?assertEqual(6, total(<<"traced">>)).
+
+collect(Parent, Acc) ->
+    receive
+        {done, Parent} -> Parent ! {events, lists:reverse(Acc)};
+        Event -> collect(Parent, [Event | Acc])
+    end.

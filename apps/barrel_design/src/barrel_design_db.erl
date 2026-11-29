@@ -86,7 +86,20 @@ bind(Pid, Inst, #{db := Db, mode := Mode} = S) ->
             {noreply, S}
     end.
 
-bind_store(Pid, Inst, Designs, #{db := Db} = S) ->
+bind_store(Pid, Inst, Designs, S) ->
+    %% no file under the root is touched unless the running registry
+    %% holds the root for barrel_design
+    case barrel_design_reservation:held() of
+        true ->
+            bind_reserved(Pid, Inst, Designs, S);
+        false ->
+            logger:notice("barrel_design: ~s waits for its data_dir reservation", [maps:get(db, S)]),
+            Backoff = maps:get(backoff, S),
+            erlang:send_after(Backoff, self(), open),
+            {noreply, S#{backoff := min(Backoff * 2, 1000)}}
+    end.
+
+bind_reserved(Pid, Inst, Designs, #{db := Db} = S) ->
     ok = barrel_design_store:clean_db_dir(Db, Inst),
     ok = barrel_design_store:mark(Db, Inst),
     {ok, Env} = barrel_docdb:store_env(Db),

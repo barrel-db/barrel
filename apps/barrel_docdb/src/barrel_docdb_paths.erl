@@ -19,7 +19,7 @@
 -behaviour(gen_server).
 
 -export([start_link/0, claim/2, release/1, check/1, remember/2, forget/1,
-         reserve/1, unreserve/1, info/0, normalize/1, overlaps/2]).
+         reserve/1, unreserve/1, reservation/1, info/0, normalize/1, overlaps/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -type path() :: [binary()].
@@ -29,6 +29,8 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 %% @doc Claim `Path' for the calling process until it exits or releases.
+%% Claiming again a path the process already holds under the same label
+%% returns the same claim.
 -spec claim(file:filename_all(), term()) ->
     {ok, reference()} | {error, {reserved_path, string()}}.
 claim(Path, Label) ->
@@ -61,6 +63,12 @@ reserve(Path) ->
 -spec unreserve(file:filename_all()) -> ok.
 unreserve(Path) ->
     gen_server:call(?MODULE, {unreserve, normalize(Path), self()}, infinity).
+
+%% @doc Who holds a reservation of exactly `Path' here: a process, the
+%% `reserved_paths' app env, or nobody.
+-spec reservation(file:filename_all()) -> {ok, pid()} | static | none.
+reservation(Path) ->
+    gen_server:call(?MODULE, {reservation, normalize(Path)}, 5000).
 
 -spec info() -> map().
 info() ->
@@ -119,16 +127,23 @@ running_writers() ->
         exit:_ -> []
     end.
 
-handle_call({claim, Path, Label, Pid}, _From, S) ->
-    case reserved_by(Path, S) of
-        none ->
-            Ref = erlang:monitor(process, Pid),
-            #{claims := Claims, pending := Pending} = S,
-            S1 = S#{claims := Claims#{Ref => {Path, Label, Pid}},
-                    pending := settle(Pid, Pending)},
-            {reply, {ok, Ref}, serve_waiting(S1)};
-        Root ->
-            {reply, {error, {reserved_path, to_string(Root)}}, S}
+handle_call({claim, Path, Label, Pid}, _From, #{claims := Claims} = S) ->
+    case [R || {R, {P, L, O}} <- maps:to_list(Claims), P =:= Path, L =:= Label, O =:= Pid] of
+        [Ref | _] ->
+            %% a retry after a timed-out call that was granted late
+            {reply, {ok, Ref}, S};
+        [] ->
+            case reserved_by(Path, S) of
+                none ->
+                    Ref = erlang:monitor(process, Pid),
+                    #{pending := Pending} = S,
+                    S1 = S#{claims := Claims#{Ref => {Path, Label, Pid}},
+                            pending := settle(Pid, Pending)},
+                    {reply, {ok, Ref}, serve_waiting(S1)};
+                Root ->
+                    %% a refused writer stays pending until it exits
+                    {reply, {error, {reserved_path, to_string(Root)}}, S}
+            end
     end;
 handle_call({release, Ref}, _From, #{claims := Claims} = S) ->
     erlang:demonitor(Ref, [flush]),
@@ -141,18 +156,33 @@ handle_call({check, Ref}, _From, #{claims := Claims} = S) ->
 handle_call({remember, Name, Path}, _From, #{closed := Closed, forgotten := F} = S) ->
     {reply, ok, S#{closed := Closed#{Name => Path}, forgotten := maps:remove(Name, F)}};
 handle_call({forget, Name}, _From, #{closed := Closed, forgotten := F} = S) ->
-    {reply, ok, S#{closed := maps:remove(Name, Closed), forgotten := F#{Name => true}}};
+    %% only a load already running can bring the name back; one started
+    %% later reads a system database that no longer has it
+    F1 = case maps:get(closed_state, S) of
+        loading -> F#{Name => true};
+        _ -> F
+    end,
+    {reply, ok, S#{closed := maps:remove(Name, Closed), forgotten := F1}};
 handle_call({reserve, Path, Pid}, From, S) ->
+    handle_call({reserve, Path, Pid, none}, From, S);
+handle_call({reserve, Path, Pid, Req}, From, S) ->
     S1 = load_closed(S),
     case ready(S1) of
         true ->
-            {Reply, S2} = do_reserve(Path, Pid, S1),
+            {Reply, S2} = do_reserve(Path, Pid, Req, S1),
             {reply, Reply, S2};
-        false -> {noreply, S1#{waiting := maps:get(waiting, S1) ++ [{From, Path, Pid}]}}
+        false -> {noreply, S1#{waiting := maps:get(waiting, S1) ++ [{From, Path, Pid, Req}]}}
     end;
+handle_call({reservation, Path}, _From, #{static := Static, reserved := Res} = S) ->
+    Reply = case {lists:member(Path, Static), maps:find(Path, Res)} of
+        {true, _} -> static;
+        {false, {ok, {Pid, _, _}}} -> {ok, Pid};
+        {false, error} -> none
+    end,
+    {reply, Reply, S};
 handle_call({unreserve, Path, Pid}, _From, #{reserved := Res} = S) ->
     case maps:find(Path, Res) of
-        {ok, {Pid, Ref}} ->
+        {ok, {Pid, Ref, _}} ->
             erlang:demonitor(Ref, [flush]),
             {reply, ok, S#{reserved := maps:remove(Path, Res)}};
         _ ->
@@ -165,12 +195,21 @@ handle_call(info, _From, S) ->
               closed => maps:map(fun(_, P) -> to_string(P) end, Closed),
               ready => ready(S)}, S}.
 
+%% A reservation request whose caller timed out: drop it if it still
+%% waits, release it if it was granted under that request.
+handle_cast({cancel, Req, Pid}, #{waiting := Waiting, reserved := Res} = S) ->
+    Waiting1 = [W || {_, _, P, R} = W <- Waiting, not (R =:= Req andalso P =:= Pid)],
+    Res1 = maps:filter(fun(_, {P, Ref, R}) when R =:= Req, P =:= Pid ->
+                               erlang:demonitor(Ref, [flush]), false;
+                          (_, _) -> true
+                       end, Res),
+    {noreply, S#{waiting := Waiting1, reserved := Res1}};
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info({'DOWN', Ref, process, Pid, _}, S) ->
     #{claims := Claims, reserved := Res, pending := Pending} = S,
-    Res1 = maps:filter(fun(_, {_, R}) -> R =/= Ref end, Res),
+    Res1 = maps:filter(fun(_, {_, R, _}) -> R =/= Ref end, Res),
     Pending1 = case Pending of
         listing -> listing;
         _ -> maps:remove(Pid, Pending)
@@ -223,8 +262,8 @@ serve_waiting(#{waiting := []} = S) ->
 serve_waiting(#{waiting := Waiting} = S) ->
     case ready(S) of
         true ->
-            lists:foldl(fun({From, Path, Pid}, Acc) ->
-                                {Reply, Acc1} = do_reserve(Path, Pid, Acc),
+            lists:foldl(fun({From, Path, Pid, Req}, Acc) ->
+                                {Reply, Acc1} = do_reserve(Path, Pid, Req, Acc),
                                 gen_server:reply(From, Reply),
                                 Acc1
                         end, S#{waiting := []}, Waiting);
@@ -232,11 +271,11 @@ serve_waiting(#{waiting := Waiting} = S) ->
             S
     end.
 
-do_reserve(Path, Pid, #{data_dir := DataDir, claims := Claims, closed := Closed,
-                        reserved := Res, static := Static} = S) ->
+do_reserve(Path, Pid, Req, #{data_dir := DataDir, claims := Claims, closed := Closed,
+                             reserved := Res, static := Static} = S) ->
     %% reserving again a path this process or the app env already holds
     Mine = case maps:find(Path, Res) of
-        {ok, {Pid, _}} -> true;
+        {ok, {Pid, _, _}} -> true;
         _ -> lists:member(Path, Static)
     end,
     InUse = [{db_data_dir, to_string(DataDir)} || overlaps(Path, DataDir)]
@@ -249,7 +288,7 @@ do_reserve(Path, Pid, #{data_dir := DataDir, claims := Claims, closed := Closed,
             {ok, S};
         {[], false} ->
             Ref = erlang:monitor(process, Pid),
-            {ok, S#{reserved := Res#{Path => {Pid, Ref}}}};
+            {ok, S#{reserved := Res#{Path => {Pid, Ref, Req}}}};
         {[What | _], _} ->
             {{error, {path_in_use, What}}, S}
     end.
