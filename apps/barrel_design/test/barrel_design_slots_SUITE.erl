@@ -503,6 +503,7 @@ close_drains_activations(_Config) ->
     Trace = barrel_design_test_util:trace_calls({barrel_design_store, close, 1}, true, []),
     [_ = trace:process(element(1, Trace), P, true, [procs, monotonic_timestamp]) || P <- [Source, Job]],
     _ = trace:process(element(1, Trace), W, true, ['receive', monotonic_timestamp]),
+    Asked = erlang:monotonic_time(nanosecond),
     ok = barrel_docdb:close_db(Db),
     ok = wait_until(fun() -> not is_process_alive(Job) end, 10000),
     R1 ! go,
@@ -510,13 +511,14 @@ close_drains_activations(_Config) ->
     ?assertEqual({error, {unknown_view, <<"d">>, <<"v">>}}, answer(R2)),
     ok = wait_until(fun() -> barrel_design_dbs:lookup(Db) =:= {error, not_found} end, 10000),
     Events = barrel_design_test_util:trace_events(Trace),
-    [Closed] = [T || {trace_ts, P, exit, _, T} <- Events, P =:= Source],
-    [Seen | _] = [T || {trace_ts, P, 'receive', {'DOWN', _, process, S0, _}, T} <- Events,
-                       P =:= W, S0 =:= Source],
+    [_Closed] = [T || {trace_ts, P, exit, _, T} <- Events, P =:= Source],
+    %% the process learns of the close from the database's 'DOWN', or
+    %% first from a view whose feed read met the closing store
+    [Seen | _] = [T || {trace_ts, P, 'receive', Msg, T} <- Events, P =:= W, learns(Msg, Source)],
     [Gone] = [T || {trace_ts, P, exit, {shutdown, revoked}, T} <- Events, P =:= Job],
     [StoreClosed | _] = [T || {trace_ts, P, call, {barrel_design_store, close, _}, T} <- Events,
                               P =:= W],
-    ?assert(Closed < Seen andalso Seen < Gone andalso Gone < StoreClosed),
+    ?assert(Asked < Seen andalso Seen < Gone andalso Gone < StoreClosed),
     ?assertEqual({error, revoked}, barrel_design_slots:acquire(Db, infinity, {<<"d">>, OldA})),
     ok = barrel_design_test_util:unhold(),
     %% the same instance reopened: the cursor is gone with the close
@@ -546,6 +548,10 @@ close_drains_activations(_Config) ->
     {ok, [#{key := <<"Ada">>, value := 6}, #{key := <<"Bea">>, value := 4}], _} =
         grouped(Db, <<"d">>),
     ?assertEqual({error, invalid_continuation}, grouped(Db, <<"d">>, #{continuation => C2})).
+
+learns({'DOWN', _, process, Source, _}, Source) -> true;
+learns({'EXIT', _, {shutdown, {db_unavailable, _}}}, _Source) -> true;
+learns(_, _) -> false.
 
 %% The slot manager is killed while a reducer occupies the only slot. Its
 %% job dies before the new manager serves anything, the reader survives
