@@ -180,7 +180,8 @@ global token. Tokens for remote servers live in the node's
 
 With barrel_design in the release (`rebar3 as design_server release -n
 barrel_server`, OTP 29), the `design` routes install designs and read their
-views. Without it they answer 501 `designs_unavailable`.
+views. Without it they answer 501 `designs_unavailable`; the official image and
+tarballs are built without it.
 
 ```
 GET    /db/:db/_design                           installed designs
@@ -327,4 +328,4 @@ $ curl localhost:8080/db/mydb/changes
   [synchronization](synchronization.md)), with bearer, Ed25519 signed-request,
   and mTLS auth (all opt-in; bearer is the default). HTTP/2 and HTTP/3 serving
   ship (opt-in via `listeners`); note H3 is TLS-serving but not yet a client-cert
-  gate. gRPC, WebTransport, a unix-socket adapter, and OpenAPI are later phases.
+  gate. gRPC, WebTransport and a unix-socket adapter are later phases. The routes are described in `apps/barrel_server/priv/openapi.yaml`.

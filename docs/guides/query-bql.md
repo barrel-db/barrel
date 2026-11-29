@@ -164,7 +164,8 @@ WHERE h.lang = 'en'
 
 An application can serve its own rows as a FROM source. It registers a
 module that implements the `barrel_bql_source` behaviour, and queries
-reach it by name. barrel_design registers its views this way.
+reach it by name. barrel_design registers its views this way (see
+[Maintained views](design-views.md#query-a-view-from-bql)).
 
 ```erlang
 ok = barrel_bql:register_source(<<"rows">>, my_rows_source),
@@ -246,9 +247,11 @@ EventSource on `GET /db/:db/query?q=...`) and stream `row`, `ready`,
 
 ## Notes
 
-- v1 scope: SELECT, WHERE, ORDER BY (one key), LIMIT/OFFSET, UNNEST
-  (one), the three table functions, SUBSCRIBE. No joins, no GROUP BY,
-  no `[*]` wildcard paths (use UNNEST).
+- Scope: SELECT, WHERE, ORDER BY (one key), LIMIT/OFFSET, UNNEST
+  (one), the three table functions, registered sources, SUBSCRIBE. No
+  joins, no GROUP BY, no `[*]` wildcard paths (use UNNEST).
+- A federated context query refuses registered sources; query the
+  database directly.
 - ORDER BY, UNNEST and LIMIT/OFFSET materialize their (bounded) result
   before responding; plain filters stream.
 - `SELECT` of narrow projections still reads full documents; the

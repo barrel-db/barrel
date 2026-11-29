@@ -400,7 +400,7 @@ Every error has one shape on REST and MCP:
 | `limit_too_large` | 400 | LIMIT or k above 1000. | Lower it; narrow the WHERE clause. |
 | `too_many_contexts` | 400 | More than `details.max_contexts` contexts. | Split the query. |
 | `duplicate_context` | 400 | A context listed twice (a name and its id count as one). | List it once. |
-| `unsupported_federated_query` | 400 | OFFSET, SUBSCRIBE, UNNEST, a continuation, ORDER BY a field not selected, ordered merge without ORDER BY; `details.reason`, `accepted_shapes`. | Rewrite in an accepted shape. |
+| `unsupported_federated_query` | 400 | OFFSET, SUBSCRIBE, UNNEST, a continuation, ORDER BY a field not selected, ordered merge without ORDER BY, a registered source such as a view (`registered_source`); `details.reason`, `accepted_shapes`. | Rewrite in an accepted shape, or query the database directly. |
 | `merge_not_allowed` | 400 | A merge that does not fit the statement (`score` on rows or BM25, `ordered` on retrieval). | Leave `merge` unset. |
 | `merge_not_supported` | 400 | `rrf` or `rerank`. | Leave `merge` unset or use `interleave`. |
 | `scores_not_comparable` | 400 | `merge: score` over contexts with different embeddings; `details.context`. | Leave `merge` unset (grouped). |

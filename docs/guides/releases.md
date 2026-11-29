@@ -20,6 +20,10 @@ Each bundle has a git tag `vYYYY.MM.N` and a GitHub release holding:
 - `barrel_server` tarballs for Linux x64, Linux arm64 and macOS arm64;
 - the `barrel-server` image, `ghcr.io/barrel-db/barrel-server:YYYY.MM.N`.
 
+The tarballs and the image are built on OTP 28 without barrel_design, which
+needs OTP 29: their design routes answer 501. For views over HTTP, build a
+`design_server` release yourself (see [Maintained views](design-views.md#over-http)).
+
 Apps are not tagged on their own. Each app is published to Hex under its own
 version, which the bundle notes record.
 
