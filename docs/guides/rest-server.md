@@ -218,8 +218,23 @@ $ curl "localhost:8080/db/sales/_design/totals/_view/by_customer?group_level=exa
 - Query parameters: `key`, `start_key`, `end_key` and `key_prefix` as JSON,
   `inclusive_end`, `limit`, `reduce`, `group_level` (a number or `exact`),
   `timeout_ms`, `continuation` (the previous page's token) and `wait_for`
-  (`<instance_id>.<base64url last_seq>`). Each request has its own deadline;
-  a read cut by it answers 503 with the rows it finished and a continuation.
+  (`<instance_id>.<base64url last_seq>`). Tokens and sequences are base64url
+  without padding. HTTP has no `pin`, so it never returns `page_start`.
+
+Each request has its own deadline. A view read answers:
+
+| Status | Body | What to do |
+|---|---|---|
+| 200 | `{"rows": [...], "generation", "status", "checkpoint", "continuation"}` | More rows follow when `continuation` is present: send it back with the same selecting parameters. |
+| 503 | `{"error": "timeout", "rows": [...], "reached": {...}, "continuation": "..."}` | The deadline cut the read after it moved forward: keep `rows` once and continue with the new token. |
+| 503 | `{"error": "timeout", "rows": [], "reached": {...}}` | The deadline came first and nothing moved: retry the same request, a bounded number of times. |
+| 503 | `{"error": "timeout", "reached": {"instance_id", "last_seq"}}`, `"reached": "building"`, or no `reached` | A `wait_for` ran out before any row was read: the checkpoint reached, a first build still running, or a worker that did not answer. |
+| 503 | `{"error": "building", "checkpoint": {...}}` | The first build has not completed. |
+| 409 | `{"error": "stale_cursor"}` | The token's snapshot is gone (unused 30 s, evicted, or its design deactivated): start the read again. |
+| 400 | `{"error": "invalid_continuation"}` | The token belongs to another read, node or database instance. |
+
+`POST .../_refresh` answers 200 `{"checkpoint": ...}`, or 503 with the same
+`timeout` bodies as a `wait_for`.
 - Statement documents (ids starting with `barrel_design:`) need `admin` to be
   written from a capability token, and barrel_design's catalog (local
   documents under `barrel_design/`) is never writable from outside, by any

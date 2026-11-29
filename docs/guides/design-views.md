@@ -1,16 +1,104 @@
 # Maintained views with barrel_design
 
-`barrel_design` keeps lists and totals over a Barrel database current as documents change. You register a view once, by installing a design that holds it, and from then on its rows follow every write: open invoices by customer with a balance per customer, sales by month, tasks by assignee. Use it when your application lists and totals the same documents over and over. Reads come from the saved rows and never run your code.
+A billing team can use Barrel views to see which invoices are open and how much each customer owes. Barrel updates the list in the background as invoices and payments change. The application can reuse the list whenever someone opens a dashboard.
+
+Each list uses storage and takes processing time to maintain. A dashboard can show the latest available balance immediately, even if a recent payment is still being processed. Before issuing a statement, the application can wait until the balance includes that payment. Views are a good fit when people repeatedly ask the same question and need control over how current the answer is.
+
+For developers, `barrel_design` keeps lists and totals over a Barrel database current as documents change. You register a view once, by installing a design that holds it, and from then on its rows follow every write: open invoices by customer with a balance per customer, sales by month, tasks by assignee. A background worker turns each matching document into saved rows. Reading those rows does not rerun the map. If a query asks for a total, Barrel combines their values at read time. A custom WebAssembly reducer runs during that query and uses a guest slot.
+
+## Your first view
+
+This example needs nothing beyond the Barrel repository: no Wasm toolchain, signing key or HTTP server. Build once from the repository root, on Erlang/OTP 29, then start a shell in an empty directory:
+
+```sh
+# from the repository root
+rebar3 as design compile
+export BARREL=$PWD
+cd "$(mktemp -d)"
+ERL_LIBS=$BARREL/_build/design/lib erl
+```
+
+The databases and the view store are written under `data/` in that directory. In the shell, start barrel_design, create a database and write two open invoices for Ada:
+
+```erlang
+{ok, _} = application:ensure_all_started(barrel_design).
+Db = <<"billing">>.
+{ok, _} = barrel_docdb:create_db(Db).
+Invoice = fun(Id, Due, Lines) ->
+    #{<<"id">> => Id, <<"type">> => <<"invoice">>, <<"customer">> => <<"Ada">>,
+      <<"status">> => <<"open">>, <<"due_on">> => Due, <<"line_cents">> => Lines}
+end.
+{ok, _} = barrel_docdb:put_doc(Db, Invoice(<<"inv-102">>, <<"2026-12-01">>, [1250, 750, -200])).
+{ok, _} = barrel_docdb:put_doc(Db, Invoice(<<"inv-101">>, <<"2026-12-15">>, [1000, -250])).
+```
+
+Install a view of open invoices, keyed by customer and due date, valued by the sum of their lines. It reads document paths, so it needs no module:
+
+```erlang
+Design = #{name => <<"receivables">>, version => 1,
+           views => #{<<"open_by_customer">> => #{
+               select => <<"SELECT * FROM db WHERE type = 'invoice' AND status = 'open'">>,
+               key => [#{path => [<<"customer">>], type => text, category => true},
+                       #{path => [<<"due_on">>], type => text}],
+               value => #{sum => [<<"line_cents">>]},
+               reduce => '_sum'}}}.
+{ok, #{outcome := installed}} = barrel_design:install(Db, Design, #{}).
+View = {<<"receivables">>, <<"open_by_customer">>}.
+```
+
+The view builds in the background. Take the database's last write and let the read wait until the view includes it. You get Ada's invoices in due-date order:
+
+```erlang
+{ok, BothWritten} = barrel_docdb:db_observed_version(Db).
+barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], reduce => false,
+                                freshness => {wait_for, BothWritten}, timeout_ms => 5000}).
+```
+
+```
+{ok,[#{id => <<"inv-102">>,value => 1800,
+       key => [<<"Ada">>,<<"2026-12-01">>]},
+     #{id => <<"inv-101">>,value => 750,
+       key => [<<"Ada">>,<<"2026-12-15">>]}],
+    #{status => complete, checkpoint => #{...}, generation => 1}}
+```
+
+And her total:
+
+```erlang
+barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], group_level => 1}).
+```
+
+```
+{ok,[#{value => 2550,key => [<<"Ada">>]}],
+    #{status => complete, checkpoint => #{...}, generation => 1}}
+```
+
+Mark the 1,800-cent invoice paid, take the new last write, and read the total again with a wait for it:
+
+```erlang
+{ok, Inv102} = barrel_docdb:get_doc(Db, <<"inv-102">>).
+{ok, _} = barrel_docdb:put_doc(Db, Inv102#{<<"status">> => <<"paid">>}).
+{ok, Paid} = barrel_docdb:db_observed_version(Db).
+barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], group_level => 1,
+                                freshness => {wait_for, Paid}, timeout_ms => 5000}).
+```
+
+```
+{ok,[#{value => 750,key => [<<"Ada">>]}],
+    #{status => complete, checkpoint => #{...}, generation => 1}}
+```
+
+Without `freshness`, a read answers at once from the rows saved so far, so right after the payment it may still show 2,550. Wait for the write when the answer must include it, as before issuing a statement. (The outputs above come from a run of these lines; the checkpoints are elided.)
 
 ## How it works
 
 **The pieces.** A design is a named, versioned package you install in a database, and it holds views. A view says which documents it wants (a BQL condition) and how to turn each one into rows: a key that orders and groups them, and a value. The rule that makes rows is the map: either paths into the document, with no code, or a small WebAssembly program for logic paths cannot express. A reducer totals the values of a group: `_sum`, `_count`, or one you write in Wasm.
 
-**Keeping a view current.** Each view has a worker. It first builds rows for the documents already there, then follows the database's change feed: every write, delete, bulk load and replicated change, whether or not anyone reads the view. It saves a batch of rows and its checkpoint in one write, in a store beside the database (encrypted with the database key when the database is encrypted), so after a crash or a restart it continues where it stopped. When a new version changes how a view computes its rows, the new rows are built beside the old ones, which keep answering until the new ones have caught up. A view with `build => on_first_read` does nothing until its first read.
+**Keeping a view current.** Each view has a worker. It first builds rows for the documents already there, then follows the database's change feed: every write, delete, bulk load and replicated change, whether or not anyone reads the view. It saves a batch of rows and its checkpoint, the last write included in the saved rows, in one write, in a store beside the database (encrypted with the database key when the database is encrypted), so after a crash or a restart it continues where it stopped. When a new version changes how a view computes its rows, the new rows are built as a new generation, one built version of the rows, beside the old one, which keeps answering until the new one has caught up. A view with `build => on_first_read` does no indexing until its first read.
 
-**Reading.** You choose rows by key, by key range or by the first parts of the key, and total them per category. Reads use the saved rows and never run your map. All pages of one read see the same moment, so subtotals add up while documents change. A read gives the last saved state; to see a write you just made, ask it to wait for that write, or refresh the view. Each request has one time limit for everything it does, and when it runs out you get what was finished and a token to continue. The same views are a BQL source, so the HTTP and MCP query routes reach them too.
+**Reading.** You choose rows by key, by key range or by the first parts of the key, and total them per category. Reading those rows does not rerun the map; a total is combined at read time, and a Wasm reducer runs during that read. All pages of one read see the same moment, so subtotals add up while documents change. A read gives the last saved state; to see a write you just made, ask it to wait for that write, or refresh the view. Each request has one time limit for everything it does, and when it runs out you get what was finished and, when it moved forward, a token to continue. The same views are a BQL source, so the HTTP and MCP query routes reach them too.
 
-**Running your code safely.** A Wasm map runs once per changed document, in a fresh instance, with a fuel budget that caps its work, a time limit, a small fixed memory and two Barrel functions: read a field and emit a row. The node caps how many guest jobs run at once across all its databases. When a map fails on a document (a trap, its fuel, a limit), that document's rows go away and the error is counted until the document or the design changes. When a call only runs out of time, the node was slow rather than the document wrong: the view keeps that batch, retries it and reports itself `stalled` meanwhile.
+**Running your code safely.** A guest is the WebAssembly program your application supplies for a view. A Wasm map runs once per changed document, in a fresh instance, with a fuel budget that caps its work, a time limit, a small fixed memory and two Barrel functions: read a field and emit a row. The node caps how many guest jobs run at once across all its databases. When a map fails on a document (a trap, its fuel, a limit), that document's rows go away and the error is counted until the document or the design changes. When a call only runs out of time, the node was slow rather than the document wrong: the view keeps that batch, retries it and reports itself `stalled` meanwhile. A corrected version installed meanwhile builds beside the stalled generation and takes over once it has caught up. When a design is uninstalled or withdrawn, its guest code stops: the call returns once no job of the design runs, and none starts afterwards.
 
 **Sharing a design.** A design you install stays on that node. To offer it to other nodes, publish it: your node signs it and stores the signed copy as a document that replicates with the database. A receiving node installs it only when its own trust list accepts that key for that name and source database.
 
@@ -82,7 +170,7 @@ The third argument holds Wasm modules. This view takes everything from document 
 `install/3` checks everything before it stores anything, then answers:
 
 - `{ok, #{outcome := installed}}` the first time, and for a higher version;
-- `{ok, #{outcome := unchanged}}` for the same version with the same content, at no cost;
+- `{ok, #{outcome := unchanged}}` for the same version with the same content: nothing is stored again and no view rebuilds;
 - `{error, {version_conflict, Name, Version}}` for the same version with different content;
 - `{error, {stale_version, Name, Installed}}` for a lower version;
 - an error naming the field when the manifest is wrong.
@@ -126,18 +214,39 @@ View = {<<"receivables">>, <<"open_by_customer">>},
 - `reduce` totals the selected rows, per group of the first `group_level` parts (`0` for one total, `exact` for whole keys). It is on by default when the view has a reducer.
 - Every answer names the generation and the database checkpoint it covers. Before the first build completes, a read answers `{error, {building, Checkpoint}}`.
 
-Pages of one read come from the same moment. The first page that has more to come pins a snapshot, and every `continuation` reads it, so subtotals add up even while documents move between categories. A continuation works only on the node that issued it; after 30 seconds unused (`cursor_ttl_ms`) or past 256 per database (`max_cursors`) it answers `{error, stale_cursor}`. `pin => true` keeps the snapshot for a single page too and returns `page_start`, a token that replays the page; `release_cursor/2` frees one early.
+Pages of one read come from the same moment. The first page that has more to come pins a snapshot, and every `continuation` reads it, so subtotals add up even while documents move between categories. Pass a continuation with the same options that chose the rows (`key`, ranges, `key_prefix`, `reduce`, `group_level`); `limit` and `timeout_ms` may change. A continuation works only on the node that issued it; after 30 seconds unused (`cursor_ttl_ms`) or past 256 per database (`max_cursors`) it answers `{error, stale_cursor}`. `pin => true` keeps the snapshot for a single page too and returns `page_start`, a token that replays the page; `release_cursor/2` frees one early.
 
-Each call has one deadline for everything it does: `timeout_ms`, or the view's `read_timeout_ms` (5 seconds). A read cut by it returns what it finished:
+Each call has one deadline for everything it does: `timeout_ms`, or the view's `read_timeout_ms` (5 seconds). A call ends in one of these ways:
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| `{ok, Rows, #{continuation := Next}}` | A page, with more to come. | Keep `Rows`, then call again with `continuation => Next`. |
+| `{ok, Rows, Meta}` with no `continuation` | The last page. | Done. |
+| `{error, {timeout, #{rows := Rows, continuation := Next}}}` | The deadline cut the call after it moved forward. | Keep `Rows` once, then call again with `continuation => Next`; the new call has its own deadline. |
+| `{error, {timeout, #{rows := [], reached := Checkpoint}}}` with no `continuation` | The deadline came before the call moved forward. | Retry the same input (a first call, or the same token), a bounded number of times. |
+| `{error, {timeout, #{reached := Reached}}}` | A freshness wait ran out before any row was read. `Reached` is the checkpoint the view reached, `building` before its first build completes, or absent (`#{}`) when its worker did not answer in time. | Retry with a larger `timeout_ms`, or read without the wait. |
+
+This loop reads a whole range, never keeps a row twice and never retries forever:
 
 ```erlang
-case barrel_design:query(Db, View, #{group_level => 1, timeout_ms => 50}) of
-    {ok, Groups, _} -> Groups;
-    {error, {timeout, #{rows := Done, continuation := Next}}} ->
-        %% a new call with the token has a budget of its own
-        {ok, More, _} = barrel_design:query(Db, View, #{group_level => 1, continuation => Next}),
-        Done ++ More
-end.
+read_all(Db, View, Opts) ->
+    read_all(Db, View, Opts, Opts, [], 3).
+
+read_all(Db, View, Opts, Input, Acc, Tries) ->
+    case barrel_design:query(Db, View, Input) of
+        {ok, Rows, #{continuation := Next}} ->
+            read_all(Db, View, Opts, Opts#{continuation => Next}, Acc ++ Rows, 3);
+        {ok, Rows, _} ->
+            {ok, Acc ++ Rows};
+        {error, {timeout, #{rows := Rows, continuation := Next}}} ->
+            %% moved forward: keep these rows, go on from the new token
+            read_all(Db, View, Opts, Opts#{continuation => Next}, Acc ++ Rows, 3);
+        {error, {timeout, _}} when Tries > 1 ->
+            %% no progress and no new token: the same input again
+            read_all(Db, View, Opts, Input, Acc, Tries - 1);
+        {error, _} = Error ->
+            Error
+    end.
 ```
 
 A continuation is returned only when the call moved forward, so following them never loops.
@@ -161,7 +270,7 @@ Before exporting a statement, catch the view up with everything written so far:
 {ok, #{last_seq := _}} = barrel_design:refresh(Db, View, #{timeout_ms => 5000}).
 ```
 
-A refresh targets the last write at the time of the call, wakes the view's worker and waits (1 second by default); concurrent refreshes share the work, and a view already current answers at once. On timeout you get `{error, {timeout, Reached}}` and indexing goes on. A query whose freshness wait runs out answers `{error, {timeout, #{reached => Reached}}}`, with no continuation since nothing was read yet.
+A refresh targets the last write at the time of the call, wakes the view's worker and waits (1 second by default); concurrent refreshes share the work, and a view already current answers at once. On timeout you get `{error, {timeout, Reached}}` and indexing goes on: `Reached` is the checkpoint reached, `building` before the first build completes, or `unknown` when the worker did not answer in time. A query whose freshness wait runs out answers `{error, {timeout, #{reached => Reached}}}` (`#{}` when the worker did not answer), with no continuation since nothing was read yet.
 
 ## Release a new version
 
@@ -184,7 +293,7 @@ This stops the design's views and deletes their rows. A published design is with
 
 ## Build a view on its first read
 
-A view with `build => on_first_read` is not built at install. It costs nothing until its first query, refresh or freshness wait: the first query answers `{error, {building, Checkpoint}}` and starts it, and a refresh or wait starts it and waits. Once started it follows its database like any view, across restarts too. `status/2` reports `dormant` until then.
+A view with `build => on_first_read` is not built at install. Until its first query, refresh or freshness wait it reads no feed and runs no guest code; only its idle worker and its catalog entry exist. The first query answers `{error, {building, Checkpoint}}` and starts it, and a refresh or wait starts it and waits. Once started it follows its database like any view, across restarts too. `status/2` reports `dormant` until then.
 
 ## Query a view from BQL
 
@@ -200,7 +309,14 @@ Views are a BQL source, so `barrel_docdb:query/3`, `barrel:query/3` and the HTTP
 
 Equalities on `v.key[0]`, `v.key[1]`, ... and one range on the next part narrow the scan; BQL still checks every condition. Pass `freshness` and `timeout_ms` (or an absolute `deadline`) in the query options: one deadline covers the whole call, every page it reads included.
 
-A fold (`barrel:query_fold/5`) that stops in the middle of a page resumes at the first row it did not use: return `{stop, Acc}` when you used the row you were given, `{stop_before, Acc}` when you did not. A fold that reaches its deadline returns `{timeout, Acc, Meta}`, and `barrel_docdb:query/3` returns `{error, {timeout, #{rows := Rows, continuation := C}}}`. Only queries that stream (no `ORDER BY` other than `v.key`, no `LIMIT`, `OFFSET` or `UNNEST`) return a continuation.
+BQL pages a query its own way, with BQL continuations rather than view tokens. A query can stream, and so resume, when it has no `ORDER BY` or orders by `v.key` ascending, and has no `LIMIT`, `OFFSET` or `UNNEST`. Any other query is materialized: BQL reads its rows first, then sorts or cuts them.
+
+| Call | Streaming query cut by its deadline | Materialized query cut by its deadline |
+|---|---|---|
+| `barrel_docdb:query/3` | `{error, {timeout, #{rows := Rows, continuation := C}}}` when it reached a resumable position; no `continuation` when it made no progress | `{error, {timeout, M}}`, never a continuation |
+| `barrel:query_fold/5` | `{timeout, Acc, Meta}`, with `continuation` in `Meta` when it can resume | `{error, {timeout, M}}` |
+
+Pass a continuation back with the same query to read on; a continuation given to a materialized query answers `{error, {unsupported, continuation}}`. A fold that stops in the middle of a page resumes at the first row it did not use: return `{stop, Acc}` when you used the row you were given, `{stop_before, Acc}` when you did not.
 
 ## Add custom logic with Wasm
 
@@ -412,7 +528,7 @@ What to know:
 - Two trusted publications of the same version with different contents stop the design on every node that sees both, whatever order they arrive in. Publish a higher version, or withdraw that one, to recover; deleting one of the two does not.
 - A node that has not yet received a withdrawal runs the older publication until it does.
 - A name installed locally and a published one never mix. A statement for a locally installed name is reported `local_install`, and a local install or uninstall of a published name answers `{error, {published_design, Name}}`. To publish a name you installed locally, uninstall it first.
-- To stop trusting a key, narrow `published` and call `barrel_design:reconcile(Db)`: its designs' views stop, their reads end and none of their code runs after that.
+- To stop trusting a key, narrow `published` and call `barrel_design:reconcile(Db)`. When it returns, its designs' views have stopped, no guest job of theirs is running and none starts later; a read cut by the decision answers `{error, {unknown_view, Design, View}}`, or `{error, stale_cursor}` when it was resuming. A withdrawal and an uninstall give the same guarantee when they return.
 - A statement is written once. Editing or deleting a statement document only hides it from nodes that join later; nodes that accepted it keep their state. Over HTTP, both need `admin`.
 
 The statement format, with a test vector, is in the [architecture note](../architecture/wasm-views.md#the-statement).
@@ -428,13 +544,13 @@ Build the server with barrel_design (`rebar3 as design_server release -n barrel_
        guest := #{guest_calls := _}, store_bytes := _}} = barrel_design:status(Db, View).
 ```
 
-`status` is `dormant`, `building` or `complete`. `errors` counts documents whose map failed, `rebuilding` appears while a new generation builds, and `stalled => #{id, attempts, generation}` while a batch is held after a timeout.
+`status` is `dormant`, `building` or `complete`. `errors` counts documents whose map failed, `rebuilding` appears while a new generation builds, and `stalled => #{id, attempts, generation}` while a batch is held after a timeout (in `rebuilding` too, for the generation being built).
 
 ## Notes
 
 - Designs are stored as local documents of the database: they are part of its backups and are never replicated. Install them on each node that serves the views, or publish them.
 - A map that fails on a document (a trap, fuel, a limit) removes that document's rows and counts in `errors` until the document or the design changes.
-- A call that runs past `timeout_ms` is not the document's fault, since fuel bounds its work: the view applies nothing from that batch and retries it after a pause that doubles up to 5 seconds. Raise `timeout_ms` if a document needs longer.
+- A call that runs past `timeout_ms` is not the document's fault, since fuel bounds its work: the view applies nothing from that batch and retries it after a pause that doubles up to 5 seconds. Raise `timeout_ms` if a document needs longer. Only that generation waits: a new version builds beside it meanwhile and takes over once it has caught up.
 - Keys sort null, false, true, integers, texts, arrays; texts by their UTF-8 bytes, not a locale collation.
 - An expired document leaves rows and totals as soon as it expires, before any TTL sweep.
 - A database deleted and recreated under the same name, restored or branched starts from an empty index.

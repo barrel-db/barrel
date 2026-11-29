@@ -25,7 +25,7 @@ flowchart LR
 
 1. You install a **design** in a database: a named, versioned package of **views**. A view says which documents it wants and how to turn each one into rows.
 2. Each view has a **worker**. It builds rows for the documents already there, then follows the database's change feed, and saves rows together with a **checkpoint**: the last write it has fully applied.
-3. A **read** never runs your code. It reads the saved rows, so a thousand reads of a view cost no more guest work than one.
+3. A background worker turns each matching document into saved rows. Reading those rows does not rerun the map. If a query asks for a total, Barrel combines their values at read time. A custom WebAssembly reducer runs during that query and uses a guest slot.
 4. When paths into a document are not enough, a view's rows come from a small **WebAssembly** program. It runs in a sandbox, one document at a time, within limits the node sets.
 5. To use a design on other nodes, you **publish** it: a signed copy replicates with the database, and each node decides for itself whether it trusts it.
 
@@ -167,7 +167,7 @@ A read already paging through generation 1 keeps it, and its modules, to its las
 | Mode | What happens | Use it for |
 |---|---|---|
 | Eager (default) | Built at install, then follows every write, read or not | Lists that people open often |
-| On first read (`build => on_first_read`) | No work at all until its first query, refresh or freshness wait; then eager, across restarts too | Reports that may never be opened |
+| On first read (`build => on_first_read`) | No feed reads and no guest calls until its first query, refresh or freshness wait; then eager, across restarts too | Reports that may never be opened |
 | Refresh | Catches up with the database's last write as of the call; concurrent refreshes share the work | Before printing a statement |
 | Wait for a write | A read waits until a given write is applied | Right after saving a payment |
 
@@ -179,8 +179,9 @@ Indexing inside the write itself is not offered: a slow or failing map would the
 |---|---|
 | A map traps, runs out of fuel or exceeds a limit | The document's rows are removed and the error is recorded with its revision; `status/2` counts it until the document or the design changes. |
 | A guest job dies | Retried twice, then recorded like a failed map. |
-| A guest call runs past `timeout_ms` | Retried twice, then the batch is held: nothing from it is applied, it is retried after 100 ms, then 200 ms and so on up to 5 s, and `status/2` reports `stalled`. Fuel already bounds a map's work, so a timeout means the node was slow, not that the document is wrong. |
-| A worker or the node crashes | It resumes from its checkpoint. |
+| A guest call runs past `timeout_ms` | Retried twice, then the batch is held: nothing from it is applied, it is retried after 100 ms, then 200 ms and so on up to 5 s, and `status/2` reports `stalled`. Fuel already bounds a map's work, so a timeout means the node was slow, not that the document is wrong. Only that generation waits: the stalled current generation keeps serving its last complete rows, and a corrected version builds beside it and becomes current once it has caught up. Each generation backs off on its own. |
+| A worker or the node crashes | It resumes from its checkpoint. A worker restarted while a replacement already runs, after an upgrade or a reconnect, is never started a second time: a view has one writer. |
+| An old generation is retired | Its rows go in the same write that stops naming it; a view that opens deletes any generation its state no longer names. A caught-up view writes nothing while idle. |
 | The database gets a new instance | The old index is dropped and a new one is built for the new instance. |
 
 ## Reading a view
@@ -214,7 +215,7 @@ sequenceDiagram
 - A snapshot unused for 30 seconds (`cursor_ttl_ms`), or past 256 per database (`max_cursors`, oldest first), is released, and its tokens answer `stale_cursor`.
 - A token is returned only when it is ahead of where its request started, so following tokens never loops. `pin => true` also keeps a one-page read's snapshot and returns `page_start`, a token that replays the page; `release_cursor/2` frees a snapshot early.
 
-**One deadline per request.** A request fixes its deadline once, at entry: `deadline`, else `timeout_ms`, else the view's `read_timeout_ms` (5 seconds). The freshness wait, slot waits, scanning, reducer calls and every page BQL reads on its behalf share it. A read cut by its deadline returns the rows it finished and, when it moved forward, a token for the rest. A freshness wait that runs out answers `timeout` with no token, since nothing was read.
+**One deadline per request.** A request fixes its deadline once, at entry: `deadline`, else `timeout_ms`, else the view's `read_timeout_ms` (5 seconds). The freshness wait, slot waits, scanning, reducer calls and every page BQL reads on its behalf share it. A read cut by its deadline returns the rows it finished and, when it moved forward, a token for the rest. A freshness wait that runs out answers `{error, {timeout, #{reached => Reached}}}` with no token, since nothing was read: `Reached` is the checkpoint, or `building`, and the map is empty when the worker did not answer in time.
 
 **Freshness.** A read returns the last saved state and the checkpoint it covers. To see a write you just made, pass `freshness => {wait_for, Target}`, where `Target` is the database instance and its last write, taken after your write. `refresh` captures the database's last write when it is called, wakes the worker and waits (1 second by default); on timeout you get the checkpoint reached, and indexing goes on.
 
@@ -265,7 +266,15 @@ Guests run in erlang_wasm's interpreter. The node loads each module once, by its
 
 ### The node's guest budget
 
-Every guest job takes a slot: an indexing batch, a preview, and each call of a reducer during a read. `node_jobs` caps the jobs running at once on the node (half the schedulers by default, at least one) and `db_jobs` caps them per database (2), so one busy database cannot take every slot. A slot belongs to its job process. When a caller goes away, its job is killed, and the slot is free only once the job is gone, so a cancelled request never leaves code running beyond the budget. A read waiting for a slot spends its own deadline; an indexer that finds no slot tries again 10 ms later.
+Every guest job runs under a slot. An indexing batch takes one for the batch, and a preview one per batch. A read with a Wasm reducer takes one slot, in the reading process, before its first reducer call, holds it across every reducer call of its page (each call a job bound to that slot) and releases it when the page ends. `node_jobs` caps the slots held at once on the node (half the schedulers by default, at least one) and `db_jobs` caps them per database (2). A per-database cap limits how much one database runs; it does not reserve capacity for another, so with `node_jobs` equal to `db_jobs` one busy database can hold every slot. When a caller goes away, its job is killed, and the slot is free only once the job is gone, so a cancelled request never leaves code running beyond the budget. A read waiting for a slot spends its own deadline; an indexer that finds no slot tries again 10 ms later.
+
+**Stopping a design's code.** Each running life of a design name in a database is an activation, and every slot of the design's jobs carries it. The slot manager admits a slot, when it is taken and when a job is bound to it, only while that activation is current. What a caller can rely on:
+
+- When an uninstall, a withdrawal or a narrowed trust policy (after `reconcile/1`) returns, no guest job of that activation is running and none starts afterwards: jobs bound at that moment are killed and waited for, and reads waiting for a slot or between two reducer calls are refused. A read cut this way answers what a new call would, `unknown_view`, or `stale_cursor` when it was resuming.
+- When a database closes, before its view store closes, every bound guest job of its activations has exited, and those activations admit nothing new. The worker learns of the close from the database process going away, so an application cannot assume this is done when `close_db/1` returns.
+- After the database's process crashes, its replacement waits for the old guest jobs to exit before it reports recovery complete.
+- After a slot manager restart, admission resumes only once every job bound before the restart is gone: jobs are linked to the manager and listed in a table its supervisor owns.
+- A read that started before a withdrawal and pins its snapshot after it is refused, even when the same name was installed again in the same database.
 
 ### Totals with a Wasm reducer
 
@@ -354,7 +363,7 @@ A receiver accepts a statement only if the rebuilt payload hashes to the id, the
 
 - A publishing node has a key and a list of the names it may sign for each database (`publisher`, with `may_sign`). Signing outside it is refused.
 - A receiving node lists the keys it trusts, each for some names and some source databases, and which of its own databases accept publications (`published`). A node trusts its own key for statements of the same database.
-- Trust is checked again, from the accepted record alone, at every start and reconcile. Narrowing the trust and calling `reconcile/1` stops a published design: its views stop, its reads' snapshots close and its running guest jobs are killed, so none of its code runs after the decision.
+- Trust is checked again, from the accepted record alone, at every start and reconcile. Narrowing the trust and calling `reconcile/1` stops a published design: its views stop, its reads' snapshots close, and its guest jobs are stopped as [described above](#the-nodes-guest-budget), so none of its code runs once the call returns.
 - A name installed locally and a published one never mix: a statement for a locally installed name is reported `local_install`, and a local install or uninstall of a published name is refused.
 
 ### Versions, conflicts and recovery
@@ -467,7 +476,7 @@ The same harness on the final code, Erlang/OTP 29.1.3 (ERTS 17.1.2), same machin
 
 ## Tests
 
-barrel_design runs 159 common test cases and 75 unit tests, and its test directory passed three times with all 14 cores saturated. They cover the receivables sequence with the Zig guest, the native projection and BQL; indexing with no readers; repeated keys and moves between categories; TTL before and after a sweep; bulk, replicated and winner changes; writes during a backfill; failed maps and held batches; definition changes with readers paging through them; crashes around a write, application restarts, recreations, restores and branches; the reserved directory in both start orders and after a registry restart; snapshots across pages and generation switches; slots released on cancellation; first-read views; reducers and their bounds; deadlines and resuming through BQL; previews; data from the first version; Rust guests matching the Zig one; and publication between nodes over TCP and QUIC distribution, including conflicts in opposite arrival orders, withdrawals, interrupted decisions and revocation during a read. Every recovered index is compared with a clean computation. barrel_docdb adds suites for the path registry and BQL source deadlines; barrel_server for the design routes and the write guard. [Tests](../../apps/barrel_design/test)
+barrel_design runs 191 common test cases and 75 unit tests, and its test directory passed three times with all 14 cores saturated. They cover the receivables sequence with the Zig guest, the native projection and BQL; indexing with no readers; repeated keys and moves between categories; TTL before and after a sweep; bulk, replicated and winner changes; writes during a backfill; failed maps and held batches; definition changes with readers paging through them; crashes around a write, application restarts, recreations, restores and branches; the reserved directory in both start orders and after a registry restart; snapshots across pages and generation switches; slots released on cancellation; first-read views; reducers and their bounds; deadlines and resuming through BQL; previews; data from the first version; Rust guests matching the Zig one; and publication between nodes over TCP and QUIC distribution, including conflicts in opposite arrival orders, withdrawals, interrupted decisions and revocation during a read. The lifecycle cases drive each race at its boundary: a delayed indexer restart against an upgrade or a rebind, an indexer that dies or stalls during an upgrade, a stalled generation replaced by a corrected one, an interrupted generation switch, withdrawals while a read waits for a slot, sits between reducer calls or has a job bound, a database process or the slot manager dying with jobs running, a database close during a drain or a reconcile, a late cursor pin after a same-name reinstall, and the path registry replaced right after it granted a claim. Every recovered index is compared with a clean computation. barrel_docdb adds suites for the path registry and BQL source deadlines; barrel_server for the design routes and the write guard. [Tests](../../apps/barrel_design/test)
 
 ## Not included, and why
 
