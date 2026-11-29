@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
-- Requires erlang_wasm 0.13.0 (OTP 29).
+- Requires erlang_wasm 0.13.0 (OTP 29) and barrel_docdb 3.4.
 
 ### Added
 - Design manifests: named, versioned designs whose views select documents with a BQL predicate and build rows with a native projection or a Wasm map, totalled with `_sum` or `_count`. Manifests are checked before anything is stored; a view's signature ignores captions, so renaming a column keeps its index.
