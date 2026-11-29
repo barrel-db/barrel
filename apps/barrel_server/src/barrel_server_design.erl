@@ -146,6 +146,9 @@ refresh(Req) ->
         end,
         case Api:refresh(Db, View, Opts) of
             {ok, Cp} -> json(200, #{checkpoint => checkpoint(Cp)});
+            %% the same 503 bodies as a view read's freshness wait
+            {error, {timeout, unknown}} -> error_resp({timeout, #{}});
+            {error, {timeout, Reached}} -> error_resp({timeout, #{reached => Reached}});
             Error -> error_resp(Error)
         end
     end).

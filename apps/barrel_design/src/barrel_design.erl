@@ -421,8 +421,12 @@ read(#{pid := Pid} = Entry, Opts) ->
                 Result ->
                     Result
             end;
-        {error, {timeout, Reached}} when not is_map(Reached) ->
+        {error, {timeout, Reached}} ->
+            %% the checkpoint the view reached, or `building'
             {error, {timeout, #{reached => Reached}}};
+        {error, timeout} ->
+            %% the indexer did not answer before the deadline
+            {error, {timeout, #{}}};
         {error, _} = Error ->
             Error
     end.
@@ -764,14 +768,19 @@ refresh(Db, View) ->
 %% target is captured once, so later writes cannot move it; concurrent
 %% refreshes share the indexer's batches. Returns the checkpoint reached
 %% (it may include later writes) or, after `timeout_ms' (default 1000),
-%% `{error, {timeout, Reached}}' while indexing continues. A view
-%% already current answers at once without running any map.
+%% `{error, {timeout, Reached}}' while indexing continues: the checkpoint
+%% reached, `building', or `unknown' when the indexer did not answer. A
+%% view already current answers at once without running any map.
 -spec refresh(binary(), view_ref(), map()) -> {ok, checkpoint()} | {error, term()}.
 refresh(Db, {Design, View}, Opts) ->
     case authorize(Db, Opts) of
         ok ->
             case view_entry(Db, Design, View) of
-                {ok, #{pid := Pid}} -> barrel_design_view:refresh(Pid, deadline(Opts));
+                {ok, #{pid := Pid}} ->
+                    case barrel_design_view:refresh(Pid, deadline(Opts)) of
+                        {error, timeout} -> {error, {timeout, unknown}};
+                        Other -> Other
+                    end;
                 {error, _} = Error -> Error
             end;
         {error, _} = Error -> Error
