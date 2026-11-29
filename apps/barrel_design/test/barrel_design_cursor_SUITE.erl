@@ -6,7 +6,8 @@
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([paged_subtotals_stay_on_checkpoint/1, single_page_pin/1, token_refusals/1,
          timing_options_outside_hash/1, expired_rows_bound_scans/1, eviction/1, expiry/1,
-         crosses_generation_switch/1, release_early/1]).
+         crosses_generation_switch/1, release_early/1, switch_leaves_no_old_keys/1,
+         leftover_generations_swept/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -20,7 +21,8 @@
 all() ->
     [paged_subtotals_stay_on_checkpoint, single_page_pin, token_refusals,
      timing_options_outside_hash, expired_rows_bound_scans, eviction, expiry,
-     crosses_generation_switch, release_early].
+     crosses_generation_switch, release_early, switch_leaves_no_old_keys,
+     leftover_generations_swept].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config),
@@ -229,3 +231,72 @@ release_early(Config) ->
     {error, stale_cursor} = barrel_design:query(Db, ?V, #{reduce => false, limit => 2,
                                                           continuation => C}),
     ok = barrel_design:release_cursor(Db, C).
+
+%%====================================================================
+%% Retired generations
+%%====================================================================
+
+vid() -> barrel_design_index:view_id(<<"ar">>, <<"open">>).
+
+store(Db) ->
+    {ok, #{store := Store}} = barrel_design_dbs:lookup(Db),
+    Store.
+
+%% Keys and values of one generation, read in the live store.
+gen_kvs(Store, G) ->
+    lists:append([lists:reverse(barrel_design_store:fold(Store, L, U,
+                                                         fun(K, V, A) -> {ok, [{K, V} | A]} end,
+                                                         [], undefined))
+                   || {L, U} <- barrel_design_index:generation_ranges(vid(), G)]).
+
+switched(Db, G) ->
+    wait_until(fun() ->
+        case barrel_design:status(Db, ?V) of
+            {ok, #{generation := G, status := complete} = S} -> not maps:is_key(rebuilding, S);
+            _ -> false
+        end
+    end, 20000).
+
+%% A switch deletes the old generation in the batch that makes the new
+%% one current, while a reader pinned before it still reads the old
+%% rows from its snapshot.
+switch_leaves_no_old_keys(Config) ->
+    Db = ?config(db, Config),
+    ok = seed(Db, 100),
+    Opts = #{reduce => false, limit => 10},
+    Old = pages(Db, #{reduce => false, limit => 1000}),
+    {ok, First, #{continuation := C, generation := 1}} = barrel_design:query(Db, ?V, Opts),
+    {ok, _} = barrel_design:install(Db, design(2, <<?SELECT/binary, " AND customer = 'Ada'">>), #{}),
+    ok = switched(Db, 2),
+    ?assertEqual([], gen_kvs(store(Db), 1)),
+    Rest = pages(Db, Opts, barrel_design:query(Db, ?V, Opts#{continuation => C}), []),
+    ?assertEqual(Old, First ++ Rest).
+
+%% Keys of a generation the state no longer names, as a crash between a
+%% switch's state write and its deletes left them with earlier code (all
+%% three ranges, or only the rows): gone once the view opens again.
+leftover_generations_swept(Config) ->
+    Db = ?config(db, Config),
+    ok = seed(Db, 40),
+    Gen1 = gen_kvs(store(Db), 1),
+    Rows = [KV || {<<"r", _/binary>>, _} = KV <- Gen1],
+    ?assertNotEqual([], Rows),
+    {ok, _} = barrel_design:install(Db, design(2, <<?SELECT/binary, " AND customer = 'Ada'">>), #{}),
+    ok = switched(Db, 2),
+    Want = pages(Db, #{reduce => false, limit => 1000}),
+    lists:foreach(fun(Leftover) ->
+        {ok, Inst} = barrel_docdb:db_instance_id(Db),
+        ok = sys:suspend(barrel_design_dbs),
+        {ok, #{pid := W}} = barrel_design_dbs:lookup(Db),
+        ok = gen_server:stop(W),
+        {ok, Env} = barrel_docdb:store_env(Db),
+        {ok, Store} = barrel_design_store:open(barrel_design_store:instance_dir(Db, Inst), Env),
+        ok = barrel_design_store:write(Store, [{put, K, V} || {K, V} <- Leftover]),
+        ?assertNotEqual([], gen_kvs(Store, 1)),
+        ok = barrel_design_store:close(Store),
+        ok = sys:resume(barrel_design_dbs),
+        {ok, _} = barrel_design_dbs:ensure(Db, restore),
+        ok = switched(Db, 2),
+        ?assertEqual([], gen_kvs(store(Db), 1)),
+        ?assertEqual(Want, pages(Db, #{reduce => false, limit => 1000}))
+    end, [Gen1, Rows]).

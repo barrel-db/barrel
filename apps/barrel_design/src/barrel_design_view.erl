@@ -9,7 +9,11 @@
 %%
 %% A changed definition (or `rebuild') fills a new generation while the
 %% current one keeps serving and following the feed. When the new one
-%% catches up, one batch makes it current and the old rows are deleted.
+%% catches up, one batch makes it current and deletes the old rows: a
+%% generation is deleted in the same batch as the state write that stops
+%% naming it, and on load any generation the state does not name (left
+%% by an interrupted run of earlier code) is deleted too. A pass that
+%% reads nothing new writes nothing.
 %%
 %% A guest call cut by its `timeout_ms' says nothing about the document
 %% (fuel bounds its work): the batch is not applied and is retried after
@@ -97,7 +101,7 @@ init(#{db := Db, store := Store, design := D, view := V, instance := Inst,
           instance => Inst, waiters => [], timer => undefined, idle => 0, stalled => #{},
           batch => maps:get(batch, Args, app_env(batch_size, ?BATCH)),
           poll => app_env(poll_ms, 25), idle_poll => app_env(idle_poll_ms, 250),
-          runtime => #{}},
+          runtime => #{}, retire => []},
     {ok, S, {continue, {load, Def, Sig, Ver}}}.
 
 %% A view that has never started stays dormant: no ticks, no feed
@@ -113,8 +117,8 @@ handle_continue({load, Def, Sig, Ver}, #{store := Store, vid := Vid} = S) ->
     end,
     S1 = S#{state => State},
     {S2, _} = define(Def, Sig, Ver, S1),
-    S3 = purge_check(S2),
-    ok = persist([], S3),
+    S2a = purge_check(S2),
+    S3 = persist(leftover_ops(S2a), S2a),
     _ = started(S3) andalso (self() ! tick),
     {noreply, S3}.
 
@@ -135,8 +139,7 @@ handle_call({refresh, Deadline}, From, #{db := Db, instance := Inst} = S) ->
 handle_call(rebuild, _From, #{state := #{current := Cur}} = S0) ->
     S = ensure_started(S0),
     #{def := Def, signature := Sig, version := Ver} = Cur,
-    S1 = start_building(Def, Sig, Ver, S),
-    ok = persist([], S1),
+    S1 = persist([], start_building(Def, Sig, Ver, S)),
     {reply, {ok, building_gen(S1)}, wake(S1)};
 handle_call({set_definition, Def, Sig, Ver}, _From, S) ->
     {S1, Outcome} = define(Def, Sig, Ver, S),
@@ -144,8 +147,8 @@ handle_call({set_definition, Def, Sig, Ver}, _From, S) ->
         eager -> ensure_started(S1);
         on_first_read -> S1
     end,
-    ok = persist([], S2),
-    {reply, {ok, Outcome}, wake(S2)};
+    S3 = persist([], S2),
+    {reply, {ok, Outcome}, wake(S3)};
 handle_call(status, _From, S) ->
     {reply, status_of(S), S}.
 
@@ -186,8 +189,7 @@ ensure_started(#{state := State} = S) ->
     case started(S) of
         true -> S;
         false ->
-            S1 = S#{state := State#{started => true}},
-            ok = persist([], S1),
+            S1 = persist([], S#{state := State#{started => true}}),
             self() ! tick,
             S1
     end.
@@ -217,14 +219,30 @@ start_building(Def, Sig, Ver, S) ->
 
 drop_building(#{state := #{building := undefined}} = S) -> S;
 drop_building(#{state := #{building := #{gen := G} = B} = State} = S) ->
-    ok = delete_generation(G, S),
-    forget_runtime(G, unstall(B, S#{state := State#{building := undefined}})).
+    forget_runtime(G, unstall(B, retire(G, S#{state := State#{building := undefined}}))).
 
 building_gen(#{state := #{building := #{gen := G}}}) -> G.
 
-delete_generation(G, #{store := Store, vid := Vid}) ->
-    lists:foreach(fun({L, U}) -> ok = barrel_design_store:delete_range(Store, L, U) end,
-                  barrel_design_index:generation_ranges(Vid, G)).
+%% A generation no state will name: its keys go in the batch of the
+%% next state write, which every caller makes.
+retire(G, #{retire := Retire} = S) -> S#{retire := [G | Retire]}.
+
+%% Deletes for generations below next_gen that the state does not name:
+%% left by a switch or drop of earlier code interrupted between its
+%% state write and its range deletes. Written only where a key is found.
+leftover_ops(#{store := Store, vid := Vid,
+               state := #{current := Cur, building := B, next_gen := Next}}) ->
+    Live = lists:usort([G || #{gen := G} <- [Cur, B]]),
+    Gaps = gaps(0, Live ++ [Next]),
+    [{delete_range, L, U}
+     || {Lo, Hi} <- Gaps, T <- [<<"r">>, <<"b">>, <<"e">>],
+        {L, U} <- [{<<T/binary, Vid/binary, Lo:32>>, <<T/binary, Vid/binary, Hi:32>>}],
+        barrel_design_store:fold(Store, L, U, fun(_, _, _) -> {stop, true} end, false,
+                                 undefined)].
+
+gaps(_From, []) -> [];
+gaps(From, [G | Rest]) when From < G -> [{From, G} | gaps(G + 1, Rest)];
+gaps(_From, [G | Rest]) -> gaps(G + 1, Rest).
 
 %% A checkpoint older than the database's tombstone purge window may
 %% have missed deletes that are no longer in the feed: rebuild. It runs
@@ -332,9 +350,7 @@ put_cursor(Role, Cursor, #{state := State} = S) ->
 switch(Done, #{state := #{current := #{gen := Old} = OldCur} = State} = S0) ->
     S = unstall(OldCur, unstall(Done, S0)),
     S1 = S#{state := State#{current := Done, building := undefined}},
-    ok = persist([], S1),
-    ok = delete_generation(Old, S1),
-    forget_runtime(Old, S1).
+    forget_runtime(Old, persist([], retire(Old, S1))).
 
 after_step(true, S) -> schedule(0, S#{idle := 0});
 after_step(false, #{waiters := [_ | _], poll := Poll} = S) -> schedule(Poll, S#{idle := 0});
@@ -378,8 +394,13 @@ advance(#{gen := G, checkpoint := Since} = Cursor, #{db := Db, batch := Batch, i
                     Cursor1 = Cursor#{checkpoint := Next,
                                       complete := maps:get(complete, Cursor) orelse not Full},
                     Role = role_of(G, S1),
-                    ok = persist(Ops, put_cursor(Role, Cursor1, S1)),
-                    {ok, Cursor1, Full, S1}
+                    S2 = case Ops =:= [] andalso Cursor1 =:= Cursor
+                              andalso maps:get(retire, S1) =:= [] of
+                        %% nothing new: the persisted state already says this
+                        true -> S1;
+                        false -> persist(Ops, put_cursor(Role, Cursor1, S1))
+                    end,
+                    {ok, Cursor1, Full, S2}
             end;
         {ok, _, _, #{instance_id := Other}} ->
             {stop, {shutdown, {instance_changed, Other}}};
@@ -480,8 +501,13 @@ forget_runtime(G, #{runtime := Rts} = S) ->
         error -> S
     end.
 
-persist(Ops, #{store := Store, vid := Vid, state := State}) ->
-    barrel_design_store:write(Store, Ops ++ [barrel_design_index:state_op(Vid, State)]).
+%% Rows, the deletes of retired generations and the state, in one batch.
+persist(Ops, #{store := Store, vid := Vid, state := State, retire := Retire} = S) ->
+    Deletes = [{delete_range, L, U}
+               || G <- Retire, {L, U} <- barrel_design_index:generation_ranges(Vid, G)],
+    ok = barrel_design_store:write(Store, Ops ++ Deletes
+                                   ++ [barrel_design_index:state_op(Vid, State)]),
+    S#{retire := []}.
 
 %%====================================================================
 %% Waiters
