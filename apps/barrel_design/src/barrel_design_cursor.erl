@@ -45,13 +45,16 @@ modules(Db) ->
 
 -spec lookup(term()) -> {ok, map()} | error.
 lookup(Id) when is_integer(Id) ->
-    case ets:lookup(?T, Id) of
+    %% the table goes while its owner restarts: the cursor is gone too
+    try ets:lookup(?T, Id) of
         [{Id, Db, Inst, Vid, Gen, Snap, _, _, Activation, _}] ->
             _ = ets:update_element(?T, Id, {7, now_ms()}),
             {ok, #{db => Db, instance => Inst, vid => Vid, gen => Gen, snap => Snap,
                    activation => Activation}};
         [] ->
             error
+    catch
+        error:badarg -> error
     end;
 lookup(_) ->
     error.

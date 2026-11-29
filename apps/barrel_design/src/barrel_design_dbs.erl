@@ -29,9 +29,12 @@ ensure(Db, Mode) ->
 %% indexers and designs.
 -spec lookup(binary()) -> {ok, map()} | {error, not_found}.
 lookup(Db) ->
-    case ets:lookup(?TABLE, Db) of
+    %% the table is gone while this process restarts: nothing is served
+    try ets:lookup(?TABLE, Db) of
         [{_, Entry}] -> {ok, Entry};
         [] -> {error, not_found}
+    catch
+        error:badarg -> {error, not_found}
     end.
 
 -spec stop(binary()) -> ok.
