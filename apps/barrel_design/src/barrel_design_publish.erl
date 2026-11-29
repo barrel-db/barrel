@@ -99,13 +99,15 @@ trusted_now(Db, #{key_id := KeyId, source_db := Source, name := Name}, Policy) -
 %% `barrel_design:' document, deleted winners included: a live signed
 %% version can sit behind a deleted one. Each entry has its state under
 %% the policy (`trusted' still to be ordered, or why it is not).
--spec statements(binary(), map()) -> [entry()].
+%% A database that closed meanwhile answers its error.
+-spec statements(binary(), map()) -> {ok, [entry()]} | {error, term()}.
 statements(Db, Policy) ->
-    {ok, L} = barrel_docdb:fold_docs(Db, fun(#{<<"id">> := Id}, Acc) -> {ok, [Id | Acc]};
-                                            (_, Acc) -> {ok, Acc} end, [],
-                                     #{id_prefix => ?PREFIX, include_deleted => true}),
-    Ids = lists:reverse(L),
-    lists:append([versions(Db, Id, Policy) || Id <- Ids]).
+    case barrel_docdb:fold_docs(Db, fun(#{<<"id">> := Id}, Acc) -> {ok, [Id | Acc]};
+                                       (_, Acc) -> {ok, Acc} end, [],
+                                #{id_prefix => ?PREFIX, include_deleted => true}) of
+        {ok, L} -> {ok, lists:append([versions(Db, Id, Policy) || Id <- lists:reverse(L)])};
+        {error, _} = Error -> Error
+    end.
 
 versions(Db, Id, Policy) ->
     case barrel_docdb:get_doc_state(Db, Id) of

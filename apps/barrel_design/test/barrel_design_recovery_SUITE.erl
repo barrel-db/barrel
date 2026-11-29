@@ -10,7 +10,7 @@
          restart_race/1, restart_race_rebind/1, dies_during_set_definition/1,
          slow_view_during_upgrade/1, removed_while_restart_pending/1,
          removed_by_upgrade_while_restart_pending/1, reconnect_cadence/1,
-         missing_db_workers_detach/1, close_reopen_resumes/1]).
+         missing_db_workers_detach/1, close_reopen_resumes/1, close_during_reconcile/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -27,7 +27,8 @@ all() ->
      same_name_recreation, restore_rebuilds, branch_indexes_itself, restart_race,
      restart_race_rebind, dies_during_set_definition, slow_view_during_upgrade,
      removed_while_restart_pending, removed_by_upgrade_while_restart_pending,
-     reconnect_cadence, missing_db_workers_detach, close_reopen_resumes].
+     reconnect_cadence, missing_db_workers_detach, close_reopen_resumes,
+     close_during_reconcile].
 
 init_per_suite(Config) ->
     ok = barrel_design_test_util:start(Config),
@@ -450,3 +451,29 @@ close_reopen_resumes(Config) ->
     seed(Db, 21, 24),
     ?assertEqual(24, length(check(Db))),
     {ok, #{generation := G}} = barrel_design:status(Db, ?V).
+
+%% The database closes between a reconcile's start and its statement read
+%% (the statement poll racing a close): the database process keeps
+%% running, unbinds, and serves the view again once the database reopens.
+close_during_reconcile(Config) ->
+    Db = ?config(db, Config),
+    seed(Db, 1, 10),
+    {ok, _} = barrel_design:install(Db, design(), #{}),
+    check(Db),
+    W = worker(Db),
+    WMon = erlang:monitor(process, W),
+    Once = atomics:new(1, []),
+    ok = meck:new(barrel_design_publish, [passthrough, no_link]),
+    ok = meck:expect(barrel_design_publish, statements, fun(D, P) ->
+        _ = atomics:compare_exchange(Once, 1, 0, 1) =:= ok andalso barrel_docdb:close_db(D),
+        meck:passthrough([D, P])
+    end),
+    {ok, _} = barrel_design:reconcile(Db),
+    ok = wait_until(fun() -> barrel_design_dbs:lookup(Db) =:= {error, not_found} end, 10000),
+    meck:unload(barrel_design_publish),
+    {ok, _} = barrel_docdb:create_db(Db),
+    ok = wait_until(fun() -> barrel_design_dbs:lookup(Db) =/= {error, not_found} end, 10000),
+    seed(Db, 11, 12),
+    ?assertEqual(12, length(check(Db))),
+    receive {'DOWN', WMon, process, W, Why} -> ct:fail({worker_died, Why}) after 0 -> ok end,
+    ?assertEqual(W, worker(Db)).

@@ -430,10 +430,16 @@ statement_id(_) -> false.
 %% mark and its trusted statements. The record is the commit point;
 %% starting, upgrading or stopping views follows it, and running this
 %% again changes nothing.
+%% A database that closed under it is left as it is: its process sees the
+%% close next and unbinds, and the next bind reconciles again.
 do_reconcile(#{db := Db} = S) ->
     Policy = barrel_design_publish:policy(),
-    Entries = barrel_design_publish:statements(Db, Policy),
-    {ok, Records} = barrel_design_catalog:records(Db),
+    case {barrel_design_publish:statements(Db, Policy), barrel_design_catalog:records(Db)} of
+        {{ok, Entries}, {ok, Records}} -> do_reconcile(Entries, Records, Policy, S);
+        _ -> S
+    end.
+
+do_reconcile(Entries, Records, Policy, S) ->
     ByName = lists:foldl(fun(#{statement := #{name := N}} = E, Acc) ->
                                  maps:update_with(N, fun(L) -> [E | L] end, [E], Acc);
                             (E, Acc) ->
