@@ -1,6 +1,6 @@
 # Run barrel in Docker
 
-The `barrel-server` image runs `barrel_server`, the barrel HTTP node, with the filesystem and S3 attachment backends. Use it when you want a barrel node on a server or in a cluster without installing Erlang. You configure it with environment variables, or you mount your own `sys.config` when you need more.
+The `barrel-server` image runs `barrel_server`, the barrel HTTP node, with the filesystem and S3 attachment backends. It does not include barrel_design, so its `/db/:db/_design` routes answer 501; for views, build a `design_server` release (see [Maintained views](design-views.md#over-http)). Use it when you want a barrel node on a server or in a cluster without installing Erlang. You configure it with environment variables, or you mount your own `sys.config` when you need more.
 
 ## Start a node
 

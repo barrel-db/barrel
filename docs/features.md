@@ -38,6 +38,8 @@ them; each underlying app stays usable on its own.
 | Changes feed | Ready | `changes/2`, `subscribe/2`; HLC cursor via `hlc_encode/1`. |
 | Maintained views | Opt-in | `barrel_design` (`rebar3 as design`, OTP 29): versioned designs whose views follow every write, with category drill-down, `_sum`/`_count` or Wasm reducer totals, pinned paged reads, one deadline per read, freshness waits, refresh, first-use builds, and Wasm maps (WAT, Zig, Rust) under fuel, deadline and memory limits. Also a BQL `view(...)` source, HTTP routes (`design_server`), and signed publication to other nodes. See [design-views](guides/design-views.md). |
 | BQL queries | Ready | PartiQL dialect over docs, vectors, and BM25; live SUBSCRIBE queries. Results carry the observed version (`instance_id`, `last_seq`); the REST query route takes `max_rows` and `deadline_ms` and reports `bound`. See [query-bql](guides/query-bql.md). |
+| Registered BQL sources | Ready | Applications serve their own rows as a FROM source (`barrel_bql:register_source/2`), with one deadline per query and continuations; barrel_design's views are one. See [query-bql](guides/query-bql.md#registered-sources). |
+| Reserved directories | Ready | `barrel_docdb:reserve_path/1` and the `reserved_paths` setting keep databases out of a directory an application owns. See the [barrel_docdb README](../apps/barrel_docdb/README.md#reserve-a-directory-for-your-application). |
 | Contexts | Ready | Named datasets on this node or other `barrel_server` nodes, queried together with one BQL statement; per-source status, version and coverage; working sets with saved slices and imported snapshots that answer offline. Erlang (`barrel_ctx`), REST (`/contexts`, `/worksets`) and MCP (`context_*` tools). See [contexts](guides/contexts.md). |
 | Export and read-only import | Ready | `barrel_ctx_export`: a checksummed copy of a database, imported and verified elsewhere and served read only. See [contexts](guides/contexts.md#import-a-snapshot). |
 | Database lifecycle | Ready | `barrel_dbs`: idle close, LRU eviction, pinning, counted leases, exclusive holds, `must_exist` opens. |
@@ -51,7 +53,8 @@ them; each underlying app stays usable on its own.
 | MCP endpoint (tools, resources, live queries) | Opt-in | `/mcp` in `barrel_server`, on by default there. See [mcp](guides/mcp.md). |
 | Browser client (barrel-lite) | Ready | Offline-first TypeScript client (`clients/barrel-lite`): OPFS store, HLC-stamped writes, sync over the wire (polling or continuous SSE), multi-tab, attachment sync, a local BQL subset matching the server, and vector search (embedding pull + brute-force cosine top-k over the synced set, with server `/search` delegation; no ANN in the browser). See [barrel-lite](guides/barrel-lite.md). |
 | CORS + capability tokens on `/db` | Ready | CORS middleware and `bsp_` bearers scoped to their space's `/db` routes, so browsers can sync. See [rest-server](guides/rest-server.md). |
-| gRPC, WebTransport, unix socket, OpenAPI | Planned | Later transports on `barrel_server`. |
+| OpenAPI | Ready | `apps/barrel_server/priv/openapi.yaml` describes the REST routes; the server tests check it against the router. Not served over HTTP. |
+| gRPC, WebTransport, unix socket | Planned | Later transports on `barrel_server`. |
 | SQL API, agentfs | Planned | Later. |
 
 ## Where things run
