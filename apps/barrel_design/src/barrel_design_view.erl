@@ -371,7 +371,7 @@ wake(#{timer := Timer} = S) ->
 %% Read one feed page for a cursor, map it and publish it.
 advance(#{gen := G, checkpoint := Since} = Cursor, #{db := Db, batch := Batch, instance := Inst,
                                                     vid := Vid, store := Store} = S) ->
-    case barrel_docdb:read_feed(Db, Since, #{limit => Batch}) of
+    case read_feed(Db, Since, Batch) of
         {ok, Changes, Next, #{instance_id := Inst}} ->
             Ids = [Id || #{id := Id} <- Changes],
             Olds = maps:from_list(lists:zip(Ids, barrel_design_store:multi_get(
@@ -406,6 +406,14 @@ advance(#{gen := G, checkpoint := Since} = Cursor, #{db := Db, batch := Batch, i
             {stop, {shutdown, {instance_changed, Other}}};
         {error, Reason} ->
             {stop, {shutdown, {db_unavailable, Reason}}}
+    end.
+
+%% The source can close under a feed read, whose store then raises: the
+%% view stops as it does when the database is unavailable.
+read_feed(Db, Since, Batch) ->
+    try barrel_docdb:read_feed(Db, Since, #{limit => Batch})
+    catch
+        error:badarg -> {error, db_closed}
     end.
 
 role_of(G, #{state := #{current := #{gen := G}}}) -> current;
