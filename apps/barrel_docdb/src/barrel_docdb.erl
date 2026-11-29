@@ -97,7 +97,11 @@
 %% Reserved paths: directories no database may use
 -export([
     reserve_path/1,
-    release_path/1
+    release_path/1,
+    reserve_path_watched/1,
+    reserve_path_watched/2,
+    release_path_watched/2,
+    path_reservation/1
 ]).
 
 %% Internal: remembered per-db data dirs, read by barrel_docdb_paths and
@@ -765,6 +769,33 @@ reserve_path(Path) ->
 release_path(Path) ->
     barrel_docdb_paths:unreserve(Path).
 
+%% @doc reserve_path/1 for a process that must know when its reservation
+%% is lost. The reference is a monitor on the registry process that
+%% granted it: a `'DOWN'' for it means the reservation is gone. A refusal
+%% or `{error, registry_unavailable}' leaves no monitor behind. A request
+%% that times out is cancelled, so the caller holds nothing.
+-spec reserve_path_watched(file:filename_all()) ->
+    {ok, reference()} | {error, {path_in_use, term()}} | {error, registry_unavailable}.
+reserve_path_watched(Path) ->
+    reserve_path_watched(Path, 5000).
+
+-spec reserve_path_watched(file:filename_all(), timeout()) ->
+    {ok, reference()} | {error, {path_in_use, term()}} | {error, registry_unavailable}.
+reserve_path_watched(Path, Timeout) ->
+    barrel_docdb_paths_client:reserve_watched(Path, Timeout).
+
+%% @doc Release a reservation made with reserve_path_watched/1,2 and
+%% remove its monitor.
+-spec release_path_watched(file:filename_all(), reference()) -> ok.
+release_path_watched(Path, Watch) ->
+    barrel_docdb_paths_client:unreserve_watched(Path, Watch).
+
+%% @doc Who holds the reservation of exactly `Path' at the running
+%% registry: a process, the `reserved_paths' setting, or nobody.
+-spec path_reservation(file:filename_all()) -> {ok, pid()} | static | none.
+path_reservation(Path) ->
+    barrel_docdb_paths:reservation(Path).
+
 %% Resolve a closed db's data_dir: explicit option, else the recorded
 %% per-db dir, else the global default.
 closed_db_data_dir(Name, Opts) ->
@@ -796,16 +827,18 @@ lookup_db_dir(Name) ->
 forget_db_dir(<<"_", _/binary>>) ->
     ok;
 forget_db_dir(Name) ->
-    ok = barrel_docdb_paths:forget(Name),
-    case system_db_available() of
+    %% the record goes first: a closed-directory load started after it
+    %% cannot bring the name back, and the registry guards only a load
+    %% already running
+    _ = case system_db_available() of
         true ->
             try delete_local_doc(?SYSTEM_DB, db_dir_key(Name))
             catch _:_ -> ok
-            end,
-            ok;
+            end;
         false ->
             ok
-    end.
+    end,
+    ok = barrel_docdb_paths:forget(Name).
 
 %% True when the ?SYSTEM_DB can be read without materializing it: open,
 %% or present on disk (opened on demand). A default-only node that never

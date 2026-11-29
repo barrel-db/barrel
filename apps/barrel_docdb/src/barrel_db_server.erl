@@ -87,6 +87,10 @@
 %% Groups handed to the committer and not yet written.
 -define(MAX_INFLIGHT, 8).
 -define(DEFAULT_WRITE_CHUNK, 16).
+%% time a starting database waits for the path registry, and the
+%% timeout of one claim attempt by a running database
+-define(CLAIM_BUDGET_MS, 2000).
+-define(RECLAIM_TIMEOUT_MS, 100).
 
 -record(state, {
     name :: binary(),
@@ -130,7 +134,11 @@
     %% writer builds the next group; `inflight' holds the groups handed
     %% to it and not yet written, oldest first, with their doc ids.
     committer :: pid() | undefined,
-    inflight = [] :: [{reference(), #{binary() => true}}]
+    inflight = [] :: [{reference(), #{binary() => true}}],
+    %% monitor on the path registry process that granted this database's
+    %% path claim; its 'DOWN' means the claim must be made again
+    paths_watch :: reference() | undefined,
+    reclaim_pause = 10 :: pos_integer()
 }).
 
 %% A write request in a group commit. `seg' holds the items built in the
@@ -481,9 +489,15 @@ init(Name, Config, CompiledChannels) ->
     DbPath = filename:join([DataDir, binary_to_list(Name)]),
     %% No file is touched before the path is claimed: a reserved
     %% directory never holds a database.
-    case claim_path(Name, DbPath) of
-        ok -> init(Name, Config, CompiledChannels, DbPath);
-        {error, ClaimReason} -> {stop, ClaimReason}
+    Deadline = erlang:monotonic_time(millisecond) + ?CLAIM_BUDGET_MS,
+    case claim_path(Name, DbPath, Deadline) of
+        {ok, Watch} ->
+            case init(Name, Config, CompiledChannels, DbPath) of
+                {ok, #state{} = State} -> {ok, State#state{paths_watch = Watch}};
+                Other -> Other
+            end;
+        {error, ClaimReason} ->
+            {stop, ClaimReason}
     end.
 
 init(Name, Config, CompiledChannels, DbPath) ->
@@ -981,11 +995,12 @@ handle_info({sweep_continue, Kind, Apply}, State) ->
 handle_info({sweep_done, Kind, Result}, State) ->
     {noreply, finish_sweep(Kind, Result, State)};
 
-handle_info({'DOWN', _Ref, process, {barrel_docdb_paths, _}, _},
-            #state{name = Name, db_path = DbPath} = State) ->
-    %% the path registry restarted and lost this claim
-    ok = reclaim_path(Name, DbPath),
-    {noreply, State};
+handle_info({'DOWN', Watch, process, _, _}, #state{paths_watch = Watch} = State) ->
+    %% the registry that granted the claim is gone: claim again at its
+    %% replacement, without blocking writes meanwhile
+    reclaim_path(State#state{paths_watch = undefined, reclaim_pause = 10});
+handle_info(reclaim_path, #state{paths_watch = undefined} = State) ->
+    reclaim_path(State);
 handle_info({'DOWN', _Ref, process, Pid, Reason},
             #state{sweep_workers = Workers} = State) ->
     %% Workers wrap their work in try/catch and always report via sweep_done,
@@ -1009,29 +1024,41 @@ handle_info({'EXIT', Pid, Reason}, #state{committer = Pid} = State) ->
 handle_info(_Info, State) ->
     {noreply, State}.
 
-%% The claim lasts as long as this process; the monitor tells it when
-%% the registry restarted and must be told again.
-claim_path(Name, DbPath) ->
-    case barrel_docdb_paths:claim(DbPath, {db, Name}) of
-        {ok, _Ref} ->
-            _ = erlang:monitor(process, barrel_docdb_paths),
-            ok;
+%% The claim lasts as long as this process. Its watch is a monitor on
+%% the registry process that granted it, so a replaced registry is always
+%% noticed. A registry that cannot be reached within the budget fails the
+%% start with a reason the caller may retry.
+claim_path(Name, DbPath, Deadline) ->
+    Left = Deadline - erlang:monotonic_time(millisecond),
+    case Left > 0 andalso barrel_docdb_paths_client:claim_watched(DbPath, {db, Name}, Left) of
+        {ok, _Ref, Watch} ->
+            {ok, Watch};
+        {error, registry_unavailable} ->
+            timer:sleep(10),
+            claim_path(Name, DbPath, Deadline);
         {error, _} = Error ->
-            Error
+            Error;
+        false ->
+            {error, paths_registry_unavailable}
     end.
 
-reclaim_path(Name, DbPath) ->
-    try claim_path(Name, DbPath) of
-        ok -> ok;
-        {error, Reason} ->
-            %% a reservation was granted before this database claimed
-            %% again: it keeps running, and the conflict is logged
-            logger:error("barrel_docdb: ~s at ~s overlaps ~p", [Name, DbPath, Reason]),
-            ok
-    catch
-        exit:{noproc, _} ->
-            timer:sleep(10),
-            reclaim_path(Name, DbPath)
+%% One short attempt; the next one comes later, so writes go on. Until a
+%% grant the new registry keeps this process pending, and a grant that
+%% comes after the attempt timed out stays with it, so no overlapping
+%% reservation is granted while it runs. A refused claim means a static
+%% reservation now covers the database: it stops, and terminate closes
+%% its store before its exit settles the registry.
+reclaim_path(#state{name = Name, db_path = DbPath, reclaim_pause = Pause} = State) ->
+    case barrel_docdb_paths_client:claim_watched(DbPath, {db, Name}, ?RECLAIM_TIMEOUT_MS) of
+        {ok, _Ref, Watch} ->
+            {noreply, State#state{paths_watch = Watch, reclaim_pause = 10}};
+        {error, registry_unavailable} ->
+            erlang:send_after(Pause, self(), reclaim_path),
+            {noreply, State#state{reclaim_pause = min(Pause * 2, 1000)}};
+        {error, {reserved_path, Root}} ->
+            logger:error("barrel_docdb: ~s at ~s is now inside reserved ~s; closing",
+                         [Name, DbPath, Root]),
+            {stop, {shutdown, {reserved_path, Root}}, State}
     end.
 
 %% @doc Clean up when terminating
