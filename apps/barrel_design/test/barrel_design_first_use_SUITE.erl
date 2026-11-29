@@ -35,7 +35,6 @@ init_per_testcase(Case, Config) ->
     [{db, Db} | Config].
 
 end_per_testcase(_Case, Config) ->
-    _ = meck:unload(),
     Db = ?config(db, Config),
     _ = barrel_design:uninstall(Db, <<"ar">>),
     _ = barrel_docdb:delete_db(Db),
@@ -62,8 +61,25 @@ inv(I) ->
 
 total() -> lists:sum(lists:seq(1, 100)).
 
-feed_reads(Db) ->
-    meck:num_calls(barrel_docdb, read_feed, [Db, '_', '_']).
+%% Feed reads of Db while Fun runs, counted by a call trace: mocking
+%% barrel_docdb would reload a module every running view calls.
+feed_reads(Db, Fun) ->
+    S = trace:session_create(?MODULE, self(), []),
+    try
+        1 = trace:function(S, {barrel_docdb, read_feed, 3}, [{[Db, '_', '_'], [], []}], [global]),
+        _ = trace:process(S, all, true, [call]),
+        Fun(),
+        Ref = erlang:trace_delivered(all),
+        receive {trace_delivered, all, Ref} -> ok end
+    after
+        trace:session_destroy(S)
+    end,
+    count_reads(0).
+
+count_reads(N) ->
+    receive {trace, _, call, {barrel_docdb, read_feed, _}} -> count_reads(N + 1)
+    after 0 -> N
+    end.
 
 status(Db) ->
     {ok, #{status := S}} = barrel_design:status(Db, ?V),
@@ -75,13 +91,14 @@ status(Db) ->
 
 dormant_until_read(Config) ->
     Db = ?config(db, Config),
-    ok = meck:new(barrel_docdb, [passthrough]),
     Calls = guest_calls(),
-    ok = install(Db, on_first_read),
-    timer:sleep(500),
-    ?assertEqual(dormant, status(Db)),
+    Reads = feed_reads(Db, fun() ->
+        ok = install(Db, on_first_read),
+        timer:sleep(500),
+        ?assertEqual(dormant, status(Db))
+    end),
     ?assertEqual(Calls, guest_calls()),
-    ?assertEqual(0, feed_reads(Db)).
+    ?assertEqual(0, Reads).
 
 query_starts(Config) ->
     Db = ?config(db, Config),

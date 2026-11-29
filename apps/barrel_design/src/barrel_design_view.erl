@@ -11,6 +11,10 @@
 %% current one keeps serving and following the feed. When the new one
 %% catches up, one batch makes it current and the old rows are deleted.
 %%
+%% A guest call cut by its `timeout_ms' says nothing about the document
+%% (fuel bounds its work): the batch is not applied and is retried after
+%% a growing pause, and status reports the view `stalled' meanwhile.
+%%
 %% Freshness waits only observe progress; a refresh captures the
 %% database's last write once and wakes the indexer. Both answer with
 %% the current generation's checkpoint once it covers their target, or
@@ -24,6 +28,9 @@
 
 -define(BATCH, 64).
 -define(MAX_WAITERS, 1024).
+%% pause before retrying a stalled batch: 100 ms, doubling up to 5 s
+-define(STALL_FIRST_MS, 100).
+-define(STALL_MAX_MS, 5000).
 
 start_link(Args) ->
     gen_server:start_link(?MODULE, Args, []).
@@ -75,7 +82,7 @@ init(#{db := Db, store := Store, design := D, view := V, instance := Inst,
     process_flag(trap_exit, true),
     Vid = barrel_design_index:view_id(D, V),
     S = #{db => Db, store => Store, design => D, view => V, vid => Vid,
-          instance => Inst, waiters => [], timer => undefined, idle => 0,
+          instance => Inst, waiters => [], timer => undefined, idle => 0, stalled => undefined,
           batch => maps:get(batch, Args, app_env(batch_size, ?BATCH)),
           poll => app_env(poll_ms, 25), idle_poll => app_env(idle_poll_ms, 250),
           runtime => #{}},
@@ -235,23 +242,42 @@ step(#{state := State} = S) ->
     case advance(Cur, S) of
         {stop, Reason} -> {stop, Reason, S};
         {busy, S1} -> {noreply, answer(schedule(10, S1))};
+        {stalled, Id, S1} -> {noreply, answer(stall(Cur, Id, S1))};
         {ok, Cur1, FullC, S1} ->
-            S2 = put_cursor(current, Cur1, S1),
+            S2 = put_cursor(current, Cur1, unstall(Cur, S1)),
             case Building of
                 undefined -> {noreply, answer(after_step(FullC, S2))};
                 _ ->
                     case advance(Building, S2) of
                         {stop, Reason} -> {stop, Reason, S2};
                         {busy, S3} -> {noreply, answer(schedule(10, S3))};
+                        {stalled, Id, S3} -> {noreply, answer(stall(Building, Id, S3))};
                         {ok, #{complete := true} = Done, FullB, S3} ->
-                            S4 = switch(Done, S3),
+                            S4 = switch(Done, unstall(Building, S3)),
                             {noreply, answer(after_step(FullC orelse FullB, S4))};
                         {ok, B1, FullB, S3} ->
                             {noreply, answer(after_step(FullC orelse FullB,
-                                                        put_cursor(building, B1, S3)))}
+                                                        put_cursor(building, B1,
+                                                                   unstall(Building, S3))))}
                     end
             end
     end.
+
+%% A batch held by a timed-out call is retried after a pause that
+%% doubles with each attempt on the same document.
+stall(#{gen := G}, Id, #{db := Db, design := D, view := V} = S) ->
+    Attempts = case maps:get(stalled, S) of
+        #{generation := G, id := Id, attempts := N} -> N + 1;
+        _ -> 1
+    end,
+    Attempts =:= 1 andalso
+        logger:warning("barrel_design: ~s/~s/~s: the map of ~s ran past its timeout_ms; "
+                       "holding the batch and retrying", [Db, D, V, Id]),
+    Delay = min(?STALL_MAX_MS, ?STALL_FIRST_MS bsl min(Attempts - 1, 6)),
+    schedule(Delay, S#{stalled := #{generation => G, id => Id, attempts => Attempts}}).
+
+unstall(#{gen := G}, #{stalled := #{generation := G}} = S) -> S#{stalled := undefined};
+unstall(_Cursor, S) -> S.
 
 put_cursor(Role, Cursor, #{state := State} = S) ->
     S#{state := State#{Role := Cursor}}.
@@ -290,6 +316,8 @@ advance(#{gen := G, checkpoint := Since} = Cursor, #{db := Db, batch := Batch, i
             case map_changes(Changes, Olds, Cursor, S) of
                 {busy, S1} ->
                     {busy, S1};
+                {stalled, Id, S1} ->
+                    {stalled, Id, S1};
                 {ok, Results, S1} ->
                     Ops = lists:flatmap(fun(#{id := Id, rev := Rev} = C) ->
                         case maps:get(Id, Results) of
@@ -342,7 +370,10 @@ map_changes(Changes, Olds, #{gen := G, def := Def} = Cursor, S) ->
         busy -> {busy, S1};
         {ok, Mapped} ->
             _ = G,
-            {ok, maps:merge(maps:merge(Unchanged, Skips), Mapped), S1}
+            case [Id || #{id := Id} <- ToMap, maps:get(Id, Mapped) =:= {error, timeout}] of
+                [Id | _] -> {stalled, Id, S1};
+                [] -> {ok, maps:merge(maps:merge(Unchanged, Skips), Mapped), S1}
+            end
     end.
 
 run_maps([], _Def, _Rt, _S) ->
@@ -481,9 +512,13 @@ status_of(#{state := #{current := Cur, building := B}, instance := Inst} = S) ->
              version => maps:get(version, Cur),
              errors => Errors,
              waiters => length(maps:get(waiters, S))},
-    case B of
+    Base1 = case maps:get(stalled, S) of
         undefined -> Base;
-        #{gen := BG, checkpoint := BC} -> Base#{rebuilding => #{generation => BG, last_seq => BC}}
+        Stalled -> Base#{stalled => Stalled}
+    end,
+    case B of
+        undefined -> Base1;
+        #{gen := BG, checkpoint := BC} -> Base1#{rebuilding => #{generation => BG, last_seq => BC}}
     end.
 
 error_count(#{gen := G}, #{store := Store, vid := Vid}) ->

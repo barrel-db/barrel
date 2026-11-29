@@ -8,7 +8,8 @@
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([indexes_without_readers/1, repeated_keys/1, keys_move_between_categories/1,
          ttl_expiry/1, bulk_replicated_and_winner_changes/1, writes_during_backfill/1,
-         native_and_wasm_agree/1, failed_map_removes_rows/1, caption_edit_reuses_index/1,
+         native_and_wasm_agree/1, failed_map_removes_rows/1, timeout_holds_batch/1,
+         timeout_stalls_view/1, caption_edit_reuses_index/1,
          selector_edit_rebuilds/1, upgrade_with_readers_in_flight/1, read_options/1,
          grouped_scan_budget/1, install_rules/1, encrypted_rows/1, install_from_wat/1]).
 
@@ -24,7 +25,8 @@
 all() ->
     [indexes_without_readers, repeated_keys, keys_move_between_categories, ttl_expiry,
      bulk_replicated_and_winner_changes, writes_during_backfill, native_and_wasm_agree,
-     failed_map_removes_rows, caption_edit_reuses_index, selector_edit_rebuilds,
+     failed_map_removes_rows, timeout_holds_batch, timeout_stalls_view,
+     caption_edit_reuses_index, selector_edit_rebuilds,
      upgrade_with_readers_in_flight, read_options, grouped_scan_budget, install_rules,
      encrypted_rows, install_from_wat].
 
@@ -267,6 +269,84 @@ failed_map_removes_rows(Config) ->
     {ok, _} = barrel_design:refresh(Db, ?V, #{timeout_ms => 5000}),
     {ok, [#{key := <<"Bea">>, value := 4}]} = all_rows(Db, ?V),
     {ok, #{errors := 0}} = barrel_design:status(Db, ?V).
+
+%% A call cut by timeout_ms says nothing about the document: the batch
+%% is held, not applied, and once a retry passes every row is there,
+%% the timed-out document's included, with no error recorded.
+timeout_holds_batch(Config) ->
+    Db = ?config(db, Config),
+    seed(Db, 20),
+    Self = self(),
+    Left = counters:new(1, []),
+    ok = counters:put(Left, 1, 2),
+    ok = meck:new(barrel_design_guest, [passthrough]),
+    try
+        ok = meck:expect(barrel_design_guest, run, fun(H, Spec, Docs, Opts) ->
+            Results = meck:passthrough([H, Spec, Docs, Opts]),
+            case counters:get(Left, 1) of
+                0 -> Results;
+                _ ->
+                    ok = counters:sub(Left, 1, 1),
+                    Self ! timed_out,
+                    [case Doc of #{<<"id">> := <<"1">>} -> {error, timeout}; _ -> R end
+                     || {Doc, R} <- lists:zip(Docs, Results)]
+            end
+        end),
+        {Design, Modules} = zig_design(),
+        {ok, _} = barrel_design:install(Db, Design, Modules),
+        %% the status call is served once the held pass has finished
+        receive timed_out -> ok end,
+        {ok, #{stalled := #{id := <<"1">>}, errors := 0, status := building,
+               checkpoint := #{last_seq := <<0:96>>}}} = barrel_design:status(Db, ?V),
+        ok = wait_caught_up(Db, ?V),
+        {ok, Rows} = all_rows(Db, ?V),
+        ?assertEqual(16, length(Rows)),
+        ?assert(lists:any(fun(#{id := Id}) -> Id =:= <<"1">> end, Rows)),
+        {ok, St} = barrel_design:status(Db, ?V),
+        ?assertMatch(#{errors := 0}, St),
+        ?assertNot(maps:is_key(stalled, St))
+    after
+        ok = barrel_design:uninstall(Db, <<"ar">>),
+        meck:unload(barrel_design_guest)
+    end.
+
+%% A document whose call always outruns timeout_ms holds the view before
+%% it, retried with a growing pause and no error recorded; the view moves
+%% on once the document no longer reaches the map.
+timeout_stalls_view(Config) ->
+    Db = ?config(db, Config),
+    Wasm = guest("loop.wasm"),
+    D = crypto:hash(sha256, Wasm),
+    Design = barrel_design_test_util:design(<<"ar">>, 1, #{<<"open">> => #{
+        select => ?SELECT, map => #{module => D, fields => []},
+        key => #{type => text}, value => #{type => i64},
+        limits => #{fuel => 10000000, timeout_ms => 1}}}),
+    {ok, _} = barrel_design:install(Db, Design, #{D => Wasm}),
+    ok = wait_caught_up(Db, ?V),
+    {ok, #{checkpoint := Cp0}} = barrel_design:status(Db, ?V),
+    {ok, #{<<"rev">> := Rev}} = barrel_docdb:put_doc(Db, inv(1)),
+    ok = barrel_design_test_util:wait_until(fun() ->
+        case barrel_design:status(Db, ?V) of
+            {ok, #{stalled := #{id := <<"1">>, attempts := N}}} -> N >= 3;
+            _ -> false
+        end
+    end, 20000),
+    {ok, #{errors := 0, checkpoint := Cp0}} = barrel_design:status(Db, ?V),
+    {ok, _} = barrel_docdb:put_doc(Db, (inv(1))#{<<"status">> => <<"paid">>, <<"_rev">> => Rev}),
+    ok = wait_caught_up(Db, ?V),
+    {ok, St} = barrel_design:status(Db, ?V),
+    ?assertMatch(#{errors := 0}, St),
+    ?assertNot(maps:is_key(stalled, St)).
+
+zig_design() ->
+    Wasm = guest("open_by_customer.wasm"),
+    D = crypto:hash(sha256, Wasm),
+    {barrel_design_test_util:design(<<"ar">>, 1, #{<<"open">> => #{
+         select => ?SELECT,
+         map => #{module => D, fields => [{[<<"customer">>], text}, {[<<"due_on">>], text},
+                                         {[<<"line_cents">>], {array, i64}}]},
+         key => [#{type => text, category => true}, #{type => text}],
+         value => #{type => i64}, reduce => '_sum'}}), #{D => Wasm}}.
 
 caption_edit_reuses_index(Config) ->
     Db = ?config(db, Config),

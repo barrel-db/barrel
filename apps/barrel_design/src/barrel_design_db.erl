@@ -518,7 +518,7 @@ reply(#{name := Name, version := Ver, views := Vs}, Outcome, #{views := Views}) 
     #{name => Name, version => Ver, outcome => Outcome,
       views => maps:map(fun(V, Def) ->
           Status = case maps:find({Name, V}, Views) of
-              {ok, #{pid := Pid}} -> maps:with([generation, status, rebuilding], barrel_design_view:status(Pid));
+              {ok, #{pid := Pid}} -> maps:with([generation, status, rebuilding, stalled], barrel_design_view:status(Pid));
               error -> #{}
           end,
           Status#{signature => binary:encode_hex(barrel_design_manifest:signature(Def), lowercase)}
