@@ -3225,10 +3225,9 @@ add_neighbor(#diskann_index{nodes = Nodes} = Index, NodeId, NewNeighborId) ->
 %% Internal: RocksDB ID Mapping (for billion-scale disk mode)
 %%====================================================================
 
-%% Open or get RocksDB for ID mapping
-%% First tries to get handles from barrel_vectordb_store (shared RocksDB)
-%% Falls back to opening a standalone database if store is not running
-%% Returns {ok, Db, CfFwd, CfRev, Standalone} where Standalone is true if we opened our own DB
+%% Open the index's own RocksDB for the ID mapping, `diskann_ids' under its
+%% base path. Returns {ok, Db, CfFwd, CfRev, Standalone, Env}; Standalone
+%% is always true: the index opened the database and closes it.
 -spec open_id_db(binary(), none | map()) ->
     {ok, rocksdb:db_handle(), rocksdb:cf_handle(), rocksdb:cf_handle(),
      boolean(), term()} | {error, term()}.
@@ -3243,22 +3242,12 @@ open_id_db(BasePath, Crypto, true) ->
         {error, _} = Err -> Err
     end;
 open_id_db(BasePath, none, false) ->
-    %% Try to get handles from the shared barrel_vectordb_store first
-    case catch barrel_vectordb_store:get_diskann_db() of
-        {ok, {Db, CfFwd, CfRev}} ->
-            {ok, Db, CfFwd, CfRev, false, undefined};  %% Not standalone - managed by store
-        _ ->
-            %% Store not running, open standalone database for testing/standalone use
-            case open_standalone_id_db(BasePath, undefined, false) of
-                {ok, Db, CfFwd, CfRev} ->
-                    {ok, Db, CfFwd, CfRev, true, undefined};  %% Standalone - we manage it
-                {error, _} = Err ->
-                    Err
-            end
+    case open_standalone_id_db(BasePath, undefined, false) of
+        {ok, Db, CfFwd, CfRev} -> {ok, Db, CfFwd, CfRev, true, undefined};
+        {error, _} = Err -> Err
     end;
 open_id_db(BasePath, #{key := _} = Crypto, false) ->
-    %% An encrypted index never shares the global store's plaintext db:
-    %% always standalone under the caller's env (or one minted here)
+    %% an encrypted index opens it under the caller's env (or one minted here)
     Env = id_db_env(Crypto),
     case open_standalone_id_db(BasePath, Env, false) of
         {ok, Db, CfFwd, CfRev} ->
@@ -3392,7 +3381,7 @@ string_id_to_int(#diskann_index{id_db = Db, id_cf_fwd = CfFwd}, StringId) ->
 
 %% Close RocksDB ID mapping (only close if standalone)
 close_id_db(undefined, _) -> ok;
-close_id_db(_, false) -> ok;  %% Not standalone - shared with barrel_vectordb_store
+close_id_db(_, false) -> ok;  %% not opened by this index
 close_id_db(Db, true) ->
     unregister_standalone_db(Db),
     case rocksdb:close(Db) of
