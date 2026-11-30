@@ -5,6 +5,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- With barrel_vectordb 2.7, a `filter` on vector, keyword or hybrid search applies before the result limit, so a search returns up to `k` matching documents, and a filter that fails answers `{error, invalid_filter}`.
+
 ## [1.16.0] - 2026-11-29
 
 ### Added
