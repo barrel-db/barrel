@@ -225,6 +225,10 @@ jobs:
       - run: rebar3 as design compile
       - run: rebar3 as design eunit --app barrel_design
       - run: rebar3 as design ct --dir apps/barrel_design/test
+      # Its docs and Hex package, built the way `rebar3 hex publish` does;
+      # the package job runs on OTP 28, which cannot build this app.
+      - name: Docs and Hex package
+        run: scripts/check_package.sh barrel_design
       # The Rust guests: the toolchain pinned in guests/rust, a fresh build
       # that must equal the committed fixtures, and the suite against it.
       - name: Rust guests
