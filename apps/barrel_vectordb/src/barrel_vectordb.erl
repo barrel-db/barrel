@@ -543,8 +543,9 @@ peek(Store, Limit) ->
 %% @doc Search for similar documents using text query.
 %%
 %% Embeds the query text and finds the most similar documents using
-%% approximate nearest neighbor search. With a metadata filter the store
-%% scans for exact nearest neighbors within the scope.
+%% approximate nearest neighbor search. With a metadata filter it checks
+%% candidates in rank order and scans the stored vectors only when too few
+%% of them pass.
 %%
 %% == Example ==
 %% ```
