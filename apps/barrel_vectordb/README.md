@@ -611,11 +611,13 @@ close, a kill or an interrupted compaction. See [disk BM25](docs/bm25-disk.md).
 | `include_metadata` | true | Include metadata in results |
 | `ef_search` | max(k, 50) | Search width (higher = better recall, slower) |
 
-With a filter, vector search scans the stored vectors and keeps up to `k`
-eligible neighbors. Runtime grows with the number of vectors in the store.
-BM25 uses collection-wide term statistics and ranks matching documents
-within the scope. Hybrid search applies the predicate in both branches
-before fusion. Use a fast, deterministic predicate.
+With a filter, vector search takes neighbors from the index and checks
+them in distance order, asking for more when too few pass. When that
+still finds fewer than `k`, as with a narrow filter, it scans the stored
+vectors, and its runtime then grows with the size of the store. BM25 uses
+collection-wide term statistics and checks matches in score order, reading
+metadata only until `k` pass. Hybrid search applies the predicate in both
+branches before fusion. Use a fast, deterministic predicate.
 
 ## HNSW Parameters
 

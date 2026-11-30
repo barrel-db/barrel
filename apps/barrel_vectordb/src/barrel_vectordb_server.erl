@@ -1576,43 +1576,111 @@ do_search(QueryVector, Opts, #state{db = Db, index = Index, index_module = Mod,
             {ok, Results}
     end.
 
-%% An approximate search over the whole graph can miss every eligible row.
-%% Scan the durable vectors for scoped requests, retaining at most K winners.
-scoped_vectors(Query, Filter, Opts, #state{db = Db, cf_vectors = V,
-                                          index_module = Mod, index = Index, dimension = Dim} = State)
+%% A scoped search ranks with the unscoped index first and keeps the
+%% nearest eligible neighbors in rank order, reading metadata only for the
+%% candidates it reaches. When that finds fewer than K, it scans the
+%% stored vectors, which is exact but reads the whole store.
+scoped_vectors(Query, Filter, Opts, #state{index_module = Mod, index = Index,
+                                          dimension = Dim} = State)
   when length(Query) =:= Dim ->
     K = maps:get(k, Opts, 5),
-    Metric = scoped_metric(Mod, Index),
-    Q = encode_vector(Query),
-    Visit = fun(Id, Vec, Best) ->
-        case eligible(Id, Filter, State) of
-            false -> Best;
-            true ->
-                Distance = scoped_distance(Metric, Q, Vec),
-                Next = gb_sets:add({Distance, Id}, Best),
-                case gb_sets:size(Next) > K of
-                    true -> element(2, gb_sets:take_largest(Next));
-                    false -> Next
-                end
-        end
-    end,
-    case rocksdb:iterator(Db, V, [{fill_cache, false}]) of
-        {ok, Iter} ->
-            try
-                Best = scan_vectors(Iter, rocksdb:iterator_move(Iter, first), Visit, gb_sets:empty()),
-                Pairs = [{Id, 1.0 - D} || {D, Id} <- gb_sets:to_list(Best)],
-                {ok, hydrate_hybrid_results(Pairs, Opts, State)}
-            after rocksdb:iterator_close(Iter) end;
-        Error -> Error
+    N = Mod:size(Index),
+    Ef = maps:get(ef_search, Opts, 0),
+    SearchOpts = maps:remove(filter, Opts),
+    Rank = fun(Ask) -> Mod:search(Index, Query, Ask, SearchOpts#{ef_search => max(Ask, Ef)}) end,
+    %% fewer hits than asked means the index has no more only when it was
+    %% asked for all of them
+    Complete = fun(Hits, Ask) -> length(Hits) < Ask andalso Ask >= N end,
+    case scoped_rank(Rank, Complete, K, widen_cap(K, N), Filter, State) of
+        {ok, Hits} ->
+            {ok, hydrate_hybrid_results([{Id, 1.0 - D} || {Id, D} <- Hits], Opts, State)};
+        widen_exhausted ->
+            scan_scope(Query, Filter, K, Opts, State)
     end;
 scoped_vectors(Query, _, _, #state{dimension = Dim}) ->
     {error, {dimension_mismatch, Dim, length(Query)}}.
 
-scan_vectors(_, {error, invalid_iterator}, _, Best) -> Best;
-scan_vectors(_, {error, Reason}, _, _) -> throw({scope_error, Reason});
-scan_vectors(Iter, {ok, Id, Vec}, Visit, Best) ->
-    Next = Visit(Id, Vec, Best),
-    scan_vectors(Iter, rocksdb:iterator_move(Iter, next), Visit, Next).
+%% How many candidates a scoped search asks the unscoped ranking for before
+%% it falls back to scanning: 4 times K at first, then 4 times more each
+%% round, up to a quarter of the store and at most 4096.
+widen_cap(K, N) ->
+    max(4 * K, min(4096, N div 4)).
+
+scoped_rank(Rank, Complete, K, Cap, Filter, State) ->
+    scoped_rank(Rank, Complete, K, min(4 * K, Cap), Cap, Filter, #{}, State).
+
+scoped_rank(Rank, Complete, K, Ask, Cap, Filter, Seen, State) ->
+    Hits = Rank(Ask),
+    {Picked, Seen1} = pick_eligible(Hits, K, Filter, Seen, State),
+    case length(Picked) =:= K orelse Complete(Hits, Ask) of
+        true -> {ok, Picked};
+        false when Ask >= Cap -> widen_exhausted;
+        false -> scoped_rank(Rank, Complete, K, min(4 * Ask, Cap), Cap, Filter, Seen1, State)
+    end.
+
+%% The first K eligible hits, in rank order. Metadata is read in batches
+%% and only until K pass; `Seen' keeps the answers across widening rounds.
+pick_eligible(Hits, K, Filter, Seen, State) ->
+    pick_eligible(Hits, K, Filter, Seen, State, 0, []).
+
+pick_eligible(_, K, _, Seen, _, K, Acc) ->
+    {lists:reverse(Acc), Seen};
+pick_eligible([], _, _, Seen, _, _, Acc) ->
+    {lists:reverse(Acc), Seen};
+pick_eligible(Hits, K, Filter, Seen, State, Count, Acc) ->
+    {Chunk, Rest} = lists:split(min(max(32, K), length(Hits)), Hits),
+    New = lists:usort([Id || {Id, _} <- Chunk, not is_map_key(Id, Seen)]),
+    Seen1 = maps:merge(Seen, maps:from_list(lists:zip(New, eligible_ids(New, Filter, State)))),
+    {Count1, Acc1} = lists:foldl(
+        fun({Id, _} = Hit, {C, A}) when C < K ->
+                case maps:get(Id, Seen1) of
+                    true -> {C + 1, [Hit | A]};
+                    false -> {C, A}
+                end;
+           (_, CA) -> CA
+        end, {Count, Acc}, Chunk),
+    pick_eligible(Rest, K, Filter, Seen1, State, Count1, Acc1).
+
+%% The exact scoped search: every stored vector, its metadata read in
+%% batches, keeping at most K winners.
+scan_scope(Query, Filter, K, Opts, #state{db = Db, cf_vectors = V, index_module = Mod,
+                                         index = Index} = State) ->
+    Metric = scoped_metric(Mod, Index),
+    Q = encode_vector(Query),
+    Flush = fun(Chunk, Best) ->
+        Oks = eligible_ids([Id || {Id, _} <- Chunk], Filter, State),
+        lists:foldl(
+            fun({{Id, Vec}, true}, B) ->
+                    Next = gb_sets:add({scoped_distance(Metric, Q, Vec), Id}, B),
+                    case gb_sets:size(Next) > K of
+                        true -> element(2, gb_sets:take_largest(Next));
+                        false -> Next
+                    end;
+               ({_, false}, B) -> B
+            end, Best, lists:zip(Chunk, Oks))
+    end,
+    case rocksdb:iterator(Db, V, [{fill_cache, false}]) of
+        {ok, Iter} ->
+            try
+                Best = scan_vectors(Iter, rocksdb:iterator_move(Iter, first), Flush, [], 0,
+                                    gb_sets:empty()),
+                Pairs = [{Id, 1.0 - D} || {D, Id} <- gb_sets:to_list(Best)],
+                {ok, hydrate_hybrid_results(Pairs, Opts, State)}
+            after rocksdb:iterator_close(Iter) end;
+        Error -> Error
+    end.
+
+-define(SCAN_BATCH, 256).
+
+scan_vectors(_, {error, invalid_iterator}, Flush, Chunk, _, Best) ->
+    Flush(lists:reverse(Chunk), Best);
+scan_vectors(_, {error, Reason}, _, _, _, _) ->
+    throw({scope_error, Reason});
+scan_vectors(Iter, {ok, Id, Vec}, Flush, Chunk, N, Best) when N + 1 >= ?SCAN_BATCH ->
+    Best1 = Flush(lists:reverse([{Id, Vec} | Chunk]), Best),
+    scan_vectors(Iter, rocksdb:iterator_move(Iter, next), Flush, [], 0, Best1);
+scan_vectors(Iter, {ok, Id, Vec}, Flush, Chunk, N, Best) ->
+    scan_vectors(Iter, rocksdb:iterator_move(Iter, next), Flush, [{Id, Vec} | Chunk], N + 1, Best).
 
 %% A reopened disk index carries its original metric even if the caller
 %% omits that option on reopen.
@@ -1634,21 +1702,31 @@ scoped_distance(squared_l2, Q, V) ->
     D * D;
 scoped_distance(euclidean, Q, V) -> barrel_vectordb_distance:euclidean_distance(Q, V).
 
-eligible(Id, Filter, #state{db = Db, cf_metadata = Cf, docstore = Store}) ->
-    Meta = case Store of
-        undefined ->
-            case rocksdb:get(Db, Cf, Id, []) of
-                {ok, Bin} -> binary_to_term(Bin);
-                not_found -> #{};
-                {error, Reason} -> throw({scope_error, Reason})
-            end;
-        {Module, Ctx} ->
-            case Module:get(Ctx, Id) of
-                {ok, _, M} -> M;
-                not_found -> #{};
-                {error, Reason} -> throw({scope_error, Reason})
-            end
-    end,
+%% Whether each of Ids passes Filter, from one batched metadata read. A
+%% missing row is empty metadata, like an index-only entry.
+eligible_ids([], _Filter, _State) ->
+    [];
+eligible_ids(Ids, Filter, State) ->
+    [passes(Filter, Meta) || Meta <- batch_metadata(Ids, State)].
+
+eligible(Id, Filter, State) ->
+    [Ok] = eligible_ids([Id], Filter, State),
+    Ok.
+
+batch_metadata(Ids, #state{docstore = undefined, db = Db, cf_metadata = Cf}) ->
+    [case R of
+         {ok, Bin} -> binary_to_term(Bin);
+         not_found -> #{};
+         {error, Reason} -> throw({scope_error, Reason})
+     end || R <- rocksdb:multi_get(Db, Cf, Ids, [])];
+batch_metadata(Ids, #state{docstore = {Module, Ctx}}) ->
+    [case R of
+         {ok, _Text, Meta} -> Meta;
+         not_found -> #{};
+         {error, Reason} -> throw({scope_error, Reason})
+     end || R <- Module:multi_get(Ctx, Ids)].
+
+passes(Filter, Meta) ->
     try Filter(Meta) of
         B when is_boolean(B) -> B;
         _ -> throw({scope_error, invalid_filter})
@@ -1878,9 +1956,31 @@ do_search_bm25(#state{bm25_index = Index, bm25_backend = Backend} = State, Query
     case maps:find(filter, Opts) of
         error -> {ok, Mod:search(Index, Query, K)};
         {ok, Filter} ->
-            Accept = fun(Id) -> eligible(Id, Filter, State) end,
-            try {ok, Mod:search(Index, Query, K, Accept)}
+            try {ok, scoped_bm25(Backend, Index, Query, K, Filter, State)}
             catch throw:{scope_error, Reason} -> {error, Reason} end
+    end.
+
+%% BM25 ranks exactly, so the first K eligible matches in score order are
+%% the scoped top K. The memory index scores every document anyway: rank
+%% them all once and read metadata only until K pass. The disk index
+%% widens its top-k like a scoped vector search, then scores within the
+%% scope.
+scoped_bm25(memory, Index, Query, K, Filter, State) ->
+    #{total_docs := N} = barrel_vectordb_bm25:stats(Index),
+    {Picked, _} = pick_eligible(barrel_vectordb_bm25:search(Index, Query, max(N, 1)),
+                                K, Filter, #{}, State),
+    Picked;
+scoped_bm25(disk, Index, Query, K, Filter, State) ->
+    #{total_docs := N} = barrel_vectordb_bm25_disk:stats(Index),
+    Rank = fun(Ask) -> barrel_vectordb_bm25_disk:search(Index, Query, Ask) end,
+    %% fewer hits than asked means every match was ranked
+    Complete = fun(Hits, Ask) -> length(Hits) < Ask end,
+    case scoped_rank(Rank, Complete, K, widen_cap(K, N), Filter, State) of
+        {ok, Picked} ->
+            Picked;
+        widen_exhausted ->
+            barrel_vectordb_bm25_disk:search(Index, Query, K,
+                                             fun(Id) -> eligible(Id, Filter, State) end)
     end.
 
 %% Hybrid search combining BM25 and vector results

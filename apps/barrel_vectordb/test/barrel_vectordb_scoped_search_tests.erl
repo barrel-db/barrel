@@ -5,6 +5,46 @@ scoped_search_test_() ->
     [{atom_to_list(V) ++ "/" ++ atom_to_list(B), {timeout, 30, fun() -> exercise(V, B) end}}
      || {V, B} <- [{hnsw, memory}, {hnsw, disk}, {diskann, disk}]].
 
+%% A scope that most documents pass is served from the unscoped ranking:
+%% the filter runs on a few candidates, not on every stored document.
+wide_scope_test_() ->
+    [{atom_to_list(V) ++ "/" ++ atom_to_list(B), {timeout, 60, fun() -> wide_scope(V, B) end}}
+     || {V, B} <- [{hnsw, memory}, {hnsw, disk}, {diskann, disk}]].
+
+wide_scope(VectorBackend, Backend) ->
+    Name = binary:encode_hex(crypto:strong_rand_bytes(12)),
+    Dir = filename:join("/tmp", binary_to_list(Name)),
+    Config = #{name => Name, path => Dir, dimension => 2,
+               backend => VectorBackend, VectorBackend => #{distance_fn => euclidean},
+               bm25_backend => Backend},
+    {ok, Store} = barrel_vectordb:start_link(Config),
+    try
+        %% ten excluded documents rank first for both the vector and the
+        %% words; the 190 others pass the filter
+        Excluded = [{integer_to_binary(I), <<"needle needle needle">>, #{box => sent}, [1.0, 0.0]}
+                    || I <- lists:seq(1, 10)],
+        Eligible = [{integer_to_binary(I), <<"needle hay">>, #{box => inbox}, [1.0, I / 100]}
+                    || I <- lists:seq(11, 200)],
+        {ok, #{inserted := 200}} = barrel_vectordb:add_vector_batch(Store, Excluded ++ Eligible),
+        Calls = counters:new(1, []),
+        Filter = fun(#{box := Box}) -> counters:add(Calls, 1, 1), Box =:= inbox end,
+        Opts = #{k => 5, filter => Filter},
+        Inbox = [Id || {Id, _, _, _} <- Eligible],
+        {ok, V} = barrel_vectordb:search_vector(Store, [1.0, 0.0], Opts),
+        VIds = [Id || #{key := Id} <- V],
+        ?assertEqual(5, length(lists:usort(VIds))),
+        ?assertEqual([], VIds -- Inbox),
+        ?assert(counters:get(Calls, 1) < 100),
+        counters:put(Calls, 1, 0),
+        {ok, L} = barrel_vectordb:search_bm25(Store, <<"needle">>, Opts),
+        {ok, All} = barrel_vectordb:search_bm25(Store, <<"needle">>, #{k => 200}),
+        ?assertEqual(lists:sublist([P || {Id, _} = P <- All, lists:member(Id, Inbox)], 5), L),
+        ?assert(counters:get(Calls, 1) < 100)
+    after
+        ok = barrel_vectordb:stop(Store),
+        file:del_dir_r(Dir)
+    end.
+
 exercise(VectorBackend, Backend) ->
     Name = binary:encode_hex(crypto:strong_rand_bytes(12)),
     Dir = filename:join("/tmp", binary_to_list(Name)),

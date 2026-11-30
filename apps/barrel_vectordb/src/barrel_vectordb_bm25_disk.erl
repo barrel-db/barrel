@@ -360,11 +360,25 @@ search(Index, Query, K) ->
     {Results, _Metrics} = search_with_metrics(Index, Query, K),
     Results.
 
-%% Translate posting IDs only when the caller supplies a scope.
+%% Rank only the documents `Eligible' accepts. A document appears in the
+%% postings of every query term, so each answer is kept for the query.
 search(Index, Query, K, Eligible) ->
-    Accept = fun(IntId) -> Eligible(get_doc_string_id(Index, IntId)) end,
-    {Results, _} = search_with_metrics(Index, Query, K, Accept),
-    Results.
+    Memo = ets:new(?MODULE, [set, private]),
+    try
+        Accept = fun(IntId) ->
+            case ets:lookup(Memo, IntId) of
+                [{_, Known}] -> Known;
+                [] ->
+                    Answer = Eligible(get_doc_string_id(Index, IntId)),
+                    true = ets:insert(Memo, {IntId, Answer}),
+                    Answer
+            end
+        end,
+        {Results, _} = search_with_metrics(Index, Query, K, Accept),
+        Results
+    after
+        ets:delete(Memo)
+    end.
 
 %% @doc Search the index and return metrics for debugging/tuning
 %% Returns {Results, Metrics} where Metrics includes block skip statistics
