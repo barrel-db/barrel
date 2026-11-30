@@ -10,6 +10,9 @@
 %% External backends are written after the vector batch commits (vector-first,
 %% doc-second), so a crash between the two can leave a vector without its text;
 %% the vector column family stays authoritative for rebuild.
+%%
+%% A store may call `get/2' and `multi_get/2' from its scan processes as well
+%% as from its own, so a context must be usable from any process.
 %% @end
 -module(barrel_vectordb_docstore).
 
