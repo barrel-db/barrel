@@ -1626,8 +1626,14 @@ scoped_vectors(Query, Filter, Opts, #state{index_module = Mod, index = Index,
     K = maps:get(k, Opts, 5),
     N = Mod:size(Index),
     Ef = maps:get(ef_search, Opts, 0),
+    L = maps:get(l_search, Opts, 0),
     SearchOpts = maps:remove(filter, Opts),
-    Rank = fun(Ask) -> Mod:search(Index, Query, Ask, SearchOpts#{ef_search => max(Ask, Ef)}) end,
+    %% HNSW widens with ef_search, DiskANN with l_search: it returns at most
+    %% that many results
+    Rank = fun(Ask) ->
+        Mod:search(Index, Query, Ask, SearchOpts#{ef_search => max(Ask, Ef),
+                                                  l_search => max(Ask, L)})
+    end,
     %% fewer hits than asked means the index has no more only when it was
     %% asked for all of them
     Complete = fun(Hits, Ask) -> length(Hits) < Ask andalso Ask >= N end,
