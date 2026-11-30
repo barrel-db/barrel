@@ -614,9 +614,12 @@ close, a kill or an interrupted compaction. See [disk BM25](docs/bm25-disk.md).
 With a filter, vector search takes neighbors from the index and checks
 them in distance order, asking for more when too few pass. When that
 still finds fewer than `k`, as with a narrow filter, it scans the stored
-vectors, and its runtime then grows with the size of the store. BM25 uses
-collection-wide term statistics and checks matches in score order, reading
-metadata only until `k` pass. Hybrid search applies the predicate in both
+vectors, and its runtime then grows with the size of the store. That scan
+runs in its own process, reading the store as of the search, so the store
+keeps answering other calls meanwhile; at most `max_scans` scans run at
+once per store (a store option, half the schedulers by default) and the
+others wait their turn. BM25 uses collection-wide term statistics and
+checks matches in score order, reading metadata only until `k` pass. Hybrid search applies the predicate in both
 branches before fusion. Use a fast, deterministic predicate.
 
 ## HNSW Parameters

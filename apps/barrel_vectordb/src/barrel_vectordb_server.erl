@@ -105,7 +105,16 @@
     %% index that may diverge from committed data (persist refuses).
     index_seq = 0 :: non_neg_integer(),
     graph_dirty = false :: boolean(),
-    index_origin = new :: new | loaded | rebuilt
+    index_origin = new :: new | loaded | rebuilt,
+    %% Narrow-filter scans run in their own processes so the store keeps
+    %% answering: at most max_scans at once (monitor ref => {Pid, Job});
+    %% the others wait in order, each with the snapshot of the moment its
+    %% search was handled.
+    scans = #{} :: #{reference() => {pid(), map()}},
+    scan_queue = queue:new() :: queue:queue(map()),
+    max_scans = 1 :: pos_integer(),
+    %% read options of a scan process (its snapshot); [] in the store
+    read_opts = [] :: list()
 }).
 
 %%====================================================================
@@ -354,6 +363,7 @@ init_stores(Name, Config, DbPath, Dimension, Docstore, IndexModule,
                             State = #state{
                                 name = Name,
                                 max_batch = max_batch(Config),
+                                max_scans = max_scans(Config),
                                 db = Db,
                                 cf_vectors = maps:get(vectors, CfHandles),
                                 cf_metadata = maps:get(metadata, CfHandles),
@@ -404,6 +414,9 @@ diskann_config(_IndexModule, IndexConfig, _Crypto, _ReadOnly) ->
 max_batch(Config) ->
     maps:get(max_batch_size, maps:get(batch, Config, #{}), ?DEFAULT_MAX_BATCH).
 
+max_scans(Config) ->
+    maps:get(max_scans, Config, max(1, erlang:system_info(schedulers) div 2)).
+
 %% The write requests; everything else is served one by one.
 write_op({add, _, _, _}) -> true;
 write_op({add_vector, _, _, _, _}) -> true;
@@ -437,8 +450,10 @@ handle_call_rw(Req, From, State) ->
         true ->
             handle_write(Req, From, State);
         false ->
-            {Reply, State1} = handle_read(Req, State),
-            {reply, Reply, State1}
+            case handle_read(Req, State) of
+                {scan, Job, State1} -> {noreply, start_scan(Job, From, State1)};
+                {Reply, State1} -> {reply, Reply, State1}
+            end
     end.
 
 %% One RocksDB batch for this write and the writes already queued.
@@ -459,9 +474,13 @@ drain_calls(N, Acc, State) ->
                 true ->
                     drain_calls(N - 1, [{call, From, Req} | Acc], State);
                 false ->
-                    {Reply, State1} = handle_read(Req, State),
-                    gen_server:reply(From, Reply),
-                    drain_calls(N, Acc, State1)
+                    case handle_read(Req, State) of
+                        {scan, Job, State1} ->
+                            drain_calls(N, Acc, start_scan(Job, From, State1));
+                        {Reply, State1} ->
+                            gen_server:reply(From, Reply),
+                            drain_calls(N, Acc, State1)
+                    end
             end
     after 0 ->
         {lists:reverse(Acc), State}
@@ -517,8 +536,7 @@ handle_read({peek, Limit}, State) ->
 handle_read({search, Query, Opts}, State) ->
     case do_embed(Query, State) of
         {ok, Vector} ->
-            Result = do_search(Vector, Opts, State),
-            {Result, State};
+            read_result(do_search(Vector, Opts, State), State);
         {error, _} = Error ->
             {Error, State}
     end;
@@ -526,8 +544,7 @@ handle_read({search, Query, Opts}, State) ->
 handle_read({search_vector, Vector, Opts}, #state{dimension = Dim} = State) ->
     case length(Vector) of
         Dim ->
-            Result = do_search(Vector, Opts, State),
-            {Result, State};
+            read_result(do_search(Vector, Opts, State), State);
         Other ->
             {{error, {dimension_mismatch, Dim, Other}}, State}
     end;
@@ -547,7 +564,9 @@ handle_read(stats, #state{index = Index, index_module = Mod,
         count => Mod:size(Index),
         index => Mod:info(Index),
         index_origin => State#state.index_origin,
-        config => Config
+        config => Config,
+        scans => #{running => map_size(State#state.scans),
+                   queued => queue:len(State#state.scan_queue)}
     },
     {{ok, Stats}, State};
 
@@ -597,8 +616,7 @@ handle_read({search_hybrid, Query, Opts}, State) ->
     end,
     case Embedded of
         {ok, Vector} ->
-            Result = do_search_hybrid(State, Query, Opts, Vector),
-            {Result, State};
+            read_result(do_search_hybrid(State, Query, Opts, Vector), State);
         {error, _} = Error ->
             {Error, State}
     end;
@@ -625,11 +643,26 @@ handle_read(bm25_compact, State) ->
 handle_read(_Unknown, State) ->
     {{error, unknown_request}, State}.
 
+%% A search answers now, or hands a scan job to the read path, which runs
+%% it outside the store and answers the caller from there.
+read_result({scan, Job}, State) -> {scan, Job, State};
+read_result(Result, State) -> {Result, State}.
+
 handle_cast(Msg, State) ->
     logger:debug("barrel_vectordb_server ~p: ignoring cast ~p",
                  [self(), Msg]),
     {noreply, State}.
 
+%% A scan process ended: release its snapshot, answer its caller when it
+%% died before doing so, and start the next queued scan.
+handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{scans = Scans} = State)
+  when is_map_key(Ref, Scans) ->
+    {{_, Job}, Scans1} = maps:take(Ref, Scans),
+    case Reason of
+        normal -> end_scan(Job, none);
+        _ -> end_scan(Job, {error, {scan_failed, Reason}})
+    end,
+    {noreply, run_scans(State#state{scans = Scans1})};
 %% 'EXIT' signals (init traps exits, so a port ended in the store's
 %% context delivers one) and bare messages are never fatal.
 handle_info({'EXIT', _Pid, normal}, State) ->
@@ -911,17 +944,22 @@ docstore_multi_fetch({Module, Ctx}, _Db, _CfM, _CfT, Keys) ->
     {[meta_result(R) || R <- Results], [text_result(R) || R <- Results]}.
 
 %% @private Batch-fetch for search, honouring the need-meta / include-text flags.
-docstore_search_fetch(undefined, Db, CfM, CfT, Ids, NeedMeta, IncludeText) ->
+docstore_search_fetch(Docstore, Db, CfM, CfT, Ids, NeedMeta, IncludeText) ->
+    docstore_search_fetch(Docstore, Db, CfM, CfT, Ids, NeedMeta, IncludeText, []).
+
+%% ReadOpts apply to the store's own column families (a scan's snapshot);
+%% an external docstore reads its current state.
+docstore_search_fetch(undefined, Db, CfM, CfT, Ids, NeedMeta, IncludeText, ReadOpts) ->
     Metas = case NeedMeta of
-        true -> rocksdb:multi_get(Db, CfM, Ids, []);
+        true -> rocksdb:multi_get(Db, CfM, Ids, ReadOpts);
         false -> [not_needed || _ <- Ids]
     end,
     Texts = case IncludeText of
-        true -> rocksdb:multi_get(Db, CfT, Ids, []);
+        true -> rocksdb:multi_get(Db, CfT, Ids, ReadOpts);
         false -> [not_needed || _ <- Ids]
     end,
     {Metas, Texts};
-docstore_search_fetch({Module, Ctx}, _Db, _CfM, _CfT, Ids, NeedMeta, IncludeText) ->
+docstore_search_fetch({Module, Ctx}, _Db, _CfM, _CfT, Ids, NeedMeta, IncludeText, _ReadOpts) ->
     Results = Module:multi_get(Ctx, Ids),
     Metas = case NeedMeta of
         true -> [meta_result(R) || R <- Results];
@@ -1011,6 +1049,8 @@ terminate(_Reason, #state{db = Db, index = Index, index_module = Mod, cf_hnsw = 
                           bm25_index = BM25, bm25_backend = BM25Backend,
                           docstore = Docstore, config = Config,
                           embed_state = EmbedState} = State) ->
+    %% no scan process may read the database once it closes
+    ok = stop_scans(State),
     %% Persist index metadata and graph before closing (best effort;
     %% a kill mid-persist just means a rebuild on the next open). A
     %% read-only store leaves its files untouched.
@@ -1595,7 +1635,9 @@ scoped_vectors(Query, Filter, Opts, #state{index_module = Mod, index = Index,
         {ok, Hits} ->
             {ok, hydrate_hybrid_results([{Id, 1.0 - D} || {Id, D} <- Hits], Opts, State)};
         widen_exhausted ->
-            scan_scope(Query, Filter, K, Opts, State)
+            {scan, #{query => Query, filter => Filter, k => K, opts => Opts,
+                     metric => scoped_metric(Mod, Index),
+                     then => fun(Result, _Ctx) -> Result end}}
     end;
 scoped_vectors(Query, _, _, #state{dimension = Dim}) ->
     {error, {dimension_mismatch, Dim, length(Query)}}.
@@ -1642,13 +1684,18 @@ pick_eligible(Hits, K, Filter, Seen, State, Count, Acc) ->
     pick_eligible(Rest, K, Filter, Seen1, State, Count1, Acc1).
 
 %% The exact scoped search: every stored vector, its metadata read in
-%% batches, keeping at most K winners.
-scan_scope(Query, Filter, K, Opts, #state{db = Db, cf_vectors = V, index_module = Mod,
-                                         index = Index} = State) ->
-    Metric = scoped_metric(Mod, Index),
+%% batches, keeping at most K winners. It runs in a scan process (see
+%% start_scan/3), reading the snapshot in the context's read options, and
+%% stops between batches once its caller is gone.
+scan_scope(#{query := Query, filter := Filter, k := K, opts := Opts, metric := Metric,
+             caller_mon := CallerMon},
+           #state{db = Db, cf_vectors = V, read_opts = ReadOpts} = Ctx) ->
     Q = encode_vector(Query),
     Flush = fun(Chunk, Best) ->
-        Oks = eligible_ids([Id || {Id, _} <- Chunk], Filter, State),
+        receive {'DOWN', CallerMon, process, _, _} -> exit(normal)
+        after 0 -> ok
+        end,
+        Oks = eligible_ids([Id || {Id, _} <- Chunk], Filter, Ctx),
         lists:foldl(
             fun({{Id, Vec}, true}, B) ->
                     Next = gb_sets:add({scoped_distance(Metric, Q, Vec), Id}, B),
@@ -1659,16 +1706,83 @@ scan_scope(Query, Filter, K, Opts, #state{db = Db, cf_vectors = V, index_module 
                ({_, false}, B) -> B
             end, Best, lists:zip(Chunk, Oks))
     end,
-    case rocksdb:iterator(Db, V, [{fill_cache, false}]) of
+    case rocksdb:iterator(Db, V, [{fill_cache, false} | ReadOpts]) of
         {ok, Iter} ->
             try
                 Best = scan_vectors(Iter, rocksdb:iterator_move(Iter, first), Flush, [], 0,
                                     gb_sets:empty()),
                 Pairs = [{Id, 1.0 - D} || {D, Id} <- gb_sets:to_list(Best)],
-                {ok, hydrate_hybrid_results(Pairs, Opts, State)}
+                {ok, hydrate_hybrid_results(Pairs, Opts, Ctx)}
             after rocksdb:iterator_close(Iter) end;
         Error -> Error
     end.
+
+%% Queue a scan job with its caller and a snapshot of the store as of this
+%% call, so the scan sees every write applied before it and none after.
+start_scan(Job, From, #state{db = Db, scan_queue = Queue} = State) ->
+    Snapshot = case rocksdb:snapshot(Db) of
+        {ok, Snap} -> Snap;
+        _ -> undefined   %% a read-only store takes no writes
+    end,
+    run_scans(State#state{scan_queue = queue:in(Job#{from => From, snapshot => Snapshot},
+                                                 Queue)}).
+
+%% Start queued scans up to max_scans, dropping those whose caller is gone.
+run_scans(#state{scans = Scans, max_scans = Max, scan_queue = Queue} = State)
+  when map_size(Scans) < Max ->
+    case queue:out(Queue) of
+        {empty, _} ->
+            State;
+        {{value, #{from := {Caller, _}} = Job}, Queue1} ->
+            case is_process_alive(Caller) of
+                false ->
+                    end_scan(Job, none),
+                    run_scans(State#state{scan_queue = Queue1});
+                true ->
+                    Ctx = scan_ctx(Job, State),
+                    {Pid, Ref} = spawn_monitor(fun() -> scan_worker(Job, Ctx) end),
+                    run_scans(State#state{scans = Scans#{Ref => {Pid, Job}},
+                                          scan_queue = Queue1})
+            end
+    end;
+run_scans(State) ->
+    State.
+
+%% What a scan process needs of the store: its handles and docstore, with
+%% the in-memory indexes left out so they are not copied, and its own
+%% snapshot as read option.
+scan_ctx(#{snapshot := Snapshot}, State) ->
+    State#state{index = undefined, bm25_index = undefined, embed_state = #{},
+                scans = #{}, scan_queue = queue:new(),
+                read_opts = case Snapshot of
+                    undefined -> [];
+                    _ -> [{snapshot, Snapshot}]
+                end}.
+
+scan_worker(#{from := {Caller, _} = From, then := Then} = Job, Ctx) ->
+    CallerMon = erlang:monitor(process, Caller),
+    Reply = try Then(scan_scope(Job#{caller_mon => CallerMon}, Ctx), Ctx)
+            catch throw:{scope_error, Reason} -> {error, Reason}
+            end,
+    gen_server:reply(From, Reply).
+
+%% A scan is over: release its snapshot, and answer its caller unless the
+%% scan process already did.
+end_scan(#{from := From, snapshot := Snapshot}, Reply) ->
+    _ = Snapshot =:= undefined orelse rocksdb:release_snapshot(Snapshot),
+    _ = Reply =:= none orelse gen_server:reply(From, Reply),
+    ok.
+
+%% The store is stopping: end every scan, running or queued, before its
+%% database closes.
+stop_scans(#state{scans = Scans, scan_queue = Queue}) ->
+    maps:foreach(
+        fun(Ref, {Pid, Job}) ->
+            exit(Pid, kill),
+            receive {'DOWN', Ref, process, Pid, _} -> ok end,
+            end_scan(Job, {error, closed})
+        end, Scans),
+    lists:foreach(fun(Job) -> end_scan(Job, {error, closed}) end, queue:to_list(Queue)).
 
 -define(SCAN_BATCH, 256).
 
@@ -1713,12 +1827,13 @@ eligible(Id, Filter, State) ->
     [Ok] = eligible_ids([Id], Filter, State),
     Ok.
 
-batch_metadata(Ids, #state{docstore = undefined, db = Db, cf_metadata = Cf}) ->
+batch_metadata(Ids, #state{docstore = undefined, db = Db, cf_metadata = Cf,
+                            read_opts = ReadOpts}) ->
     [case R of
          {ok, Bin} -> binary_to_term(Bin);
          not_found -> #{};
          {error, Reason} -> throw({scope_error, Reason})
-     end || R <- rocksdb:multi_get(Db, Cf, Ids, [])];
+     end || R <- rocksdb:multi_get(Db, Cf, Ids, ReadOpts)];
 batch_metadata(Ids, #state{docstore = {Module, Ctx}}) ->
     [case R of
          {ok, _Text, Meta} -> Meta;
@@ -1992,7 +2107,17 @@ do_search_hybrid(#state{} = State, Query, Opts, Vector) ->
     case do_search_bm25(State, Query, BranchOpts) of
         {ok, BM25Results} ->
             case do_search(Vector, BranchOpts, State) of
-                {ok, VectorResults} -> fuse_results(BM25Results, VectorResults, K, Opts, State);
+                {ok, VectorResults} ->
+                    fuse_results(BM25Results, VectorResults, K, Opts, State);
+                {scan, Job} ->
+                    %% fuse in the scan process, with the BM25 branch
+                    %% already ranked here
+                    {scan, Job#{then := fun({ok, VectorResults}, Ctx) ->
+                                                fuse_results(BM25Results, VectorResults,
+                                                             K, Opts, Ctx);
+                                           (Error, _Ctx) ->
+                                                Error
+                                        end}};
                 Error -> Error
             end;
         Error -> Error
@@ -2022,7 +2147,8 @@ fuse_results(BM25Results, VectorResults, K, Opts, State) ->
 hydrate_hybrid_results([], _Opts, _State) ->
     [];
 hydrate_hybrid_results(Pairs, Opts, #state{db = Db, cf_metadata = CfM,
-                                           cf_text = CfT, docstore = Docstore}) ->
+                                           cf_text = CfT, docstore = Docstore,
+                                           read_opts = ReadOpts}) ->
     IncludeText = maps:get(include_text, Opts, true),
     IncludeMeta = maps:get(include_metadata, Opts, true),
     case IncludeText orelse IncludeMeta of
@@ -2032,7 +2158,7 @@ hydrate_hybrid_results(Pairs, Opts, #state{db = Db, cf_metadata = CfM,
             Ids = [Id || {Id, _} <- Pairs],
             {MetaResults, TextResults} =
                 docstore_search_fetch(Docstore, Db, CfM, CfT, Ids,
-                                      IncludeMeta, IncludeText),
+                                      IncludeMeta, IncludeText, ReadOpts),
             lists:map(
                 fun({{Id, Score}, MetaRes, TextRes}) ->
                     R0 = #{key => Id, score => Score},

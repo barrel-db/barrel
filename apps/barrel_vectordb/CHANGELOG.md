@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- A filtered search that has to scan the whole store, because few documents pass the filter, now scans in a separate process. The store keeps answering other calls and writes meanwhile, and the scan sees the store as it was when the search arrived. At most `max_scans` scans run at once per store (half the schedulers by default).
+
 ### Fixed
 - A metadata filter now applies before the result limit in vector, keyword and hybrid searches. A closer or more frequent match outside the filter can no longer hide an eligible document.
 
