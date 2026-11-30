@@ -1,6 +1,6 @@
 # Rust guests for barrel_design
 
-This workspace holds `barrel-v1`, a `no_std` crate for writing barrel_design maps and reducers in Rust, and two examples. Use it when you want a Wasm guest written in Rust instead of WAT or Zig.
+This workspace holds `barrel-v1`, a `no_std` crate for writing barrel_design maps and reducers in Rust, and two examples. Use it when you want a Wasm guest written in Rust instead of WAT or Zig. [Write your first Wasm map in Rust](../../../../docs/guides/wasm-map-rust.md) walks through changing and rebuilding the invoice example.
 
 ## Build
 

@@ -8,7 +8,11 @@ For developers, `barrel_design` keeps lists and totals over a Barrel database cu
 
 ## Your first view
 
-This example needs nothing beyond the Barrel repository: no Wasm toolchain, signing key or HTTP server. Build once from the repository root, on Erlang/OTP 29, then start a shell in an empty directory:
+This walkthrough runs a real WebAssembly function on Ada's invoices: an invoice map written in Rust, compiled and included in the Barrel repository. You need Erlang/OTP 29 and the repository. Rebar fetches erlang_wasm, the Wasm runtime, when it builds barrel_design, so you need no Rust or Zig toolchain, signing key or HTTP server.
+
+### Start Barrel with Wasm support
+
+Build once from the repository root, then start a shell in an empty directory. The databases and the view store are written under `data/` in that directory:
 
 ```sh
 # from the repository root
@@ -18,35 +22,58 @@ cd "$(mktemp -d)"
 ERL_LIBS=$BARREL/_build/design/lib erl
 ```
 
-The databases and the view store are written under `data/` in that directory. In the shell, start barrel_design, create a database and write two open invoices for Ada:
-
 ```erlang
 {ok, _} = application:ensure_all_started(barrel_design).
-Db = <<"billing">>.
-{ok, _} = barrel_docdb:create_db(Db).
+```
+
+Starting barrel_design starts barrel_docdb and the Wasm runtime with it. To add barrel_design to your own application instead, see [Add it to your application](#add-it-to-your-application).
+
+### Run the invoice function on one invoice
+
+The invoice map reads three fields of an invoice: the customer, the due date and the line amounts. It emits one row, keyed by customer and due date, whose value is the sum of the lines. Load the compiled module, describe the view it serves, and preview it on Ada's first invoice, whose lines are 1,250, 750 and -200 cents:
+
+```erlang
+{ok, Wasm} = file:read_file(os:getenv("BARREL") ++
+    "/apps/barrel_design/test/guests/rust_open_by_customer.wasm").
+Fields = [{[<<"customer">>], text}, {[<<"due_on">>], text},
+          {[<<"line_cents">>], {array, i64}}].
+Open = #{select => <<"SELECT * FROM db WHERE type = 'invoice' AND status = 'open'">>,
+         map => #{fields => Fields},
+         key => [#{type => text, category => true}, #{type => text}],
+         value => #{type => i64}, reduce => '_sum'}.
 Invoice = fun(Id, Due, Lines) ->
     #{<<"id">> => Id, <<"type">> => <<"invoice">>, <<"customer">> => <<"Ada">>,
       <<"status">> => <<"open">>, <<"due_on">> => Due, <<"line_cents">> => Lines}
 end.
-{ok, _} = barrel_docdb:put_doc(Db, Invoice(<<"inv-102">>, <<"2026-12-01">>, [1250, 750, -200])).
-{ok, _} = barrel_docdb:put_doc(Db, Invoice(<<"inv-101">>, <<"2026-12-15">>, [1000, -250])).
+barrel_design:preview({wasm, Wasm}, Open,
+    [Invoice(<<"inv-102">>, <<"2026-12-01">>, [1250, 750, -200])]).
 ```
 
-Install a view of open invoices, keyed by customer and due date, valued by the sum of their lines. It reads document paths, so it needs no module:
+```
+{ok,[#{id => <<"inv-102">>,selected => true,
+       rows => [#{value => 1800,key => [<<"Ada">>,<<"2026-12-01">>]}]}]}
+```
+
+`preview` runs the view without installing anything. The invoice gives one row: key `["Ada", "2026-12-01"]`, value 1,800, its balance. The map reads the fields by position, in the order `Fields` lists them. To change what it does, follow [Write your first Wasm map in Rust](wasm-map-rust.md).
+
+### Install it and read the view
+
+Create the database, write Ada's two invoices, and install the same function as a view. The design names the module by its digest, the SHA-256 of its bytes, and `install/3` receives the bytes once:
 
 ```erlang
+Db = <<"billing">>.
+{ok, _} = barrel_docdb:create_db(Db).
+{ok, _} = barrel_docdb:put_doc(Db, Invoice(<<"inv-102">>, <<"2026-12-01">>, [1250, 750, -200])).
+{ok, _} = barrel_docdb:put_doc(Db, Invoice(<<"inv-101">>, <<"2026-12-15">>, [1000, -250])).
+Digest = crypto:hash(sha256, Wasm).
 Design = #{name => <<"receivables">>, version => 1,
-           views => #{<<"open_by_customer">> => #{
-               select => <<"SELECT * FROM db WHERE type = 'invoice' AND status = 'open'">>,
-               key => [#{path => [<<"customer">>], type => text, category => true},
-                       #{path => [<<"due_on">>], type => text}],
-               value => #{sum => [<<"line_cents">>]},
-               reduce => '_sum'}}}.
-{ok, #{outcome := installed}} = barrel_design:install(Db, Design, #{}).
+           views => #{<<"open_by_customer">> =>
+                          Open#{map => #{module => Digest, fields => Fields}}}}.
+{ok, #{outcome := installed}} = barrel_design:install(Db, Design, #{Digest => Wasm}).
 View = {<<"receivables">>, <<"open_by_customer">>}.
 ```
 
-`select` keeps only open invoices. The first part of `key` groups them by customer, and the second puts each customer's invoices in due-date order. `value` adds the lines on one invoice. `_sum` adds those invoice amounts when you ask for the customer's balance.
+`select` keeps only open invoices. The first part of `key` groups them by customer, and the second puts each customer's invoices in due-date order. The map's value adds the lines on one invoice. `_sum` adds those invoice amounts when you ask for the customer's balance.
 
 The view builds in the background. Take the database's last write and let the read wait until the view includes it. You get Ada's invoices in due-date order:
 
@@ -57,14 +84,12 @@ barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], reduce => false,
 ```
 
 ```
-{ok,[#{id => <<"inv-102">>,value => 1800,
-       key => [<<"Ada">>,<<"2026-12-01">>]},
-     #{id => <<"inv-101">>,value => 750,
-       key => [<<"Ada">>,<<"2026-12-15">>]}],
+{ok,[#{id => <<"inv-102">>,value => 1800,key => [<<"Ada">>,<<"2026-12-01">>]},
+     #{id => <<"inv-101">>,value => 750,key => [<<"Ada">>,<<"2026-12-15">>]}],
     #{status => complete, checkpoint => #{...}, generation => 1}}
 ```
 
-And her total:
+And her balance:
 
 ```erlang
 barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], group_level => 1}).
@@ -75,7 +100,7 @@ barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], group_level => 1}).
     #{status => complete, checkpoint => #{...}, generation => 1}}
 ```
 
-Mark the 1,800-cent invoice paid, take the new last write, and read the total again with a wait for it:
+Mark the 1,800-cent invoice paid, take the new last write, and read the balance again with a wait for it:
 
 ```erlang
 {ok, Inv102} = barrel_docdb:get_doc(Db, <<"inv-102">>).
@@ -91,6 +116,23 @@ barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], group_level => 1,
 ```
 
 Ada now owes 750 cents. For a dashboard, you can show the latest balance Barrel has ready: without `freshness`, a read answers at once from the rows saved so far, so right after the payment it may still show 2,550. For a statement that must include this payment, use `freshness => {wait_for, Paid}`. (The outputs above come from a run of these lines; the checkpoints are elided.)
+
+### Use built-in fields and sums
+
+The same rows need no module. A view can take its key from document paths and add up a list for its value, and Barrel computes the rows itself:
+
+```erlang
+PathsView = #{select => <<"SELECT * FROM db WHERE type = 'invoice' AND status = 'open'">>,
+              key => [#{path => [<<"customer">>], type => text, category => true},
+                      #{path => [<<"due_on">>], type => text}],
+              value => #{sum => [<<"line_cents">>]},
+              reduce => '_sum'}.
+{ok, #{outcome := installed}} = barrel_design:install(Db,
+    #{name => <<"receivables_paths">>, version => 1,
+      views => #{<<"open_by_customer">> => PathsView}}, #{}).
+```
+
+Read with the same options, it gives the same rows and balances as the invoice function. Use paths when they describe the rows; write a map when a row needs logic they cannot express, such as an amount computed from several fields.
 
 ## How it works
 
@@ -417,7 +459,7 @@ zig build-exe open_by_customer.zig -target wasm32-freestanding -O ReleaseSmall \
   --initial-memory=65536 --max-memory=65536 -femit-bin=open_by_customer.wasm
 ```
 
-For Rust, the `barrel-v1` crate in [`apps/barrel_design/guests/rust`](../../apps/barrel_design/guests/rust/README.md) reads fields, emits rows and writes reducers without allocating. Its toolchain is pinned and its builds do not depend on where the tree is, so a module keeps its digest from one build to the next.
+For Rust, the `barrel-v1` crate in [`apps/barrel_design/guests/rust`](../../apps/barrel_design/guests/rust/README.md) reads fields, emits rows and writes reducers without allocating. Its toolchain is pinned and its builds do not depend on where the tree is, so a module keeps its digest from one build to the next. [Write your first Wasm map in Rust](wasm-map-rust.md) changes and rebuilds the invoice map step by step.
 
 ### Limits
 
