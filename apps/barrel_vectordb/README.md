@@ -259,7 +259,7 @@ Reduce memory usage with TurboQuant compression:
     bits => 3
 }).
 
-%% Encode vector (768 floats -> ~388 bytes)
+%% Encode vector (768 floats -> 1012 bytes)
 Code = barrel_vectordb_turboquant:encode(TQ, Vector).
 
 %% Fast distance computation

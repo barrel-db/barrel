@@ -10,7 +10,7 @@ TurboQuant is a data-oblivious 3-bit vector quantization algorithm based on [Goo
 
 - **No training required** - Works immediately on any data
 - **Deterministic** - Same seed produces same results
-- **~8x compression** - 768-dim vectors: 3KB to ~388 bytes
+- **About 3x compression** - a 768-dim vector goes from 3,072 bytes to 1,012 bytes at 3 bits
 - **1-3% recall loss** - Minimal accuracy impact vs float32
 - **SIMD-accelerated** - AVX2/NEON optimized distance computation
 
@@ -28,7 +28,7 @@ TurboQuant is a data-oblivious 3-bit vector quantization algorithm based on [Goo
 %% Encode a vector
 Vector = lists:seq(1, 768),  %% Your embedding
 Code = barrel_vectordb_turboquant:encode(TQ, Vector).
-%% Code is ~388 bytes vs 3072 bytes (768 * 4)
+%% Code is 1012 bytes vs 3072 bytes (768 * 4)
 
 %% Decode back to approximate vector
 Decoded = barrel_vectordb_turboquant:decode(TQ, Code).
@@ -153,8 +153,8 @@ Returns:
     rotation_seed => 42,
     qjl_iterations => 5,
     qjl_learning_rate => 0.1,
-    bytes_per_vector => 388,
-    compression_ratio => 7.92,
+    bytes_per_vector => 1012,
+    compression_ratio => 3.035573122529644,
     training_required => false
 }
 ```
@@ -215,11 +215,13 @@ For D=768:
 
 | Dimension | Bits | Bytes | Compression |
 |-----------|------|-------|-------------|
-| 384 | 3 | 196 | 7.8x |
-| 768 | 3 | 388 | 7.9x |
-| 1536 | 3 | 772 | 8.0x |
-| 768 | 2 | 340 | 9.0x |
-| 768 | 4 | 436 | 7.0x |
+| 384 | 3 | 508 | 3.0x |
+| 768 | 3 | 1012 | 3.0x |
+| 1536 | 3 | 2020 | 3.0x |
+| 768 | 2 | 964 | 3.2x |
+| 768 | 4 | 1060 | 2.9x |
+
+A code holds a 4-byte header, 2 bytes per pair of dimensions for the radius, the angle bits, and one QJL bit per dimension, so the ratio stays near 3x whatever the bit width.
 
 ### NIF Speedup
 
@@ -266,7 +268,7 @@ Results = barrel_vectordb_hnsw:search(Index1, Query, 10).
 1. **Index creation** - TurboQuant config is initialized
 2. **Add vector** - Vector is encoded and stored as compact code
 3. **Search** - Query tables are precomputed once, ADC used for all distance computations
-4. **Reranking** - Optional: decode top candidates for exact distance reranking
+4. **Reading back** - getting a vector back from the index decodes its code; search ranks with ADC distances and does not rerank with exact ones
 
 ## Best Practices
 
