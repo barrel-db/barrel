@@ -526,14 +526,14 @@ close_drains_activations(_Config) ->
     ok = wait_until(fun() -> barrel_design_dbs:lookup(Db) =/= {error, not_found} end, 10000),
     ok = wait_caught_up(Db, {<<"d">>, <<"v">>}),
     ?assertEqual({error, stale_cursor}, grouped(Db, <<"d">>, #{continuation => C})),
-    {monitors, Base} = process_info(W, monitors),
+    {monitors, Base} = quiet_monitors(W),
     [begin
          ok = barrel_docdb:close_db(Db),
          ok = wait_until(fun() -> barrel_design_dbs:lookup(Db) =:= {error, not_found} end, 10000),
          {ok, _} = barrel_docdb:create_db(Db),
          ok = wait_until(fun() -> barrel_design_dbs:lookup(Db) =/= {error, not_found} end, 10000)
      end || _ <- lists:seq(1, 20)],
-    {monitors, After} = process_info(W, monitors),
+    {monitors, After} = quiet_monitors(W),
     ?assertEqual(length(Base), length(After)),
     %% deleted and recreated: a new instance
     {ok, [_], #{continuation := C2}} = grouped(Db, <<"d">>, #{limit => 1}),
@@ -548,6 +548,13 @@ close_drains_activations(_Config) ->
     {ok, [#{key := <<"Ada">>, value := 6}, #{key := <<"Bea">>, value := 4}], _} =
         grouped(Db, <<"d">>),
     ?assertEqual({error, invalid_continuation}, grouped(Db, <<"d">>, #{continuation => C2})).
+
+%% A process's monitors between two messages. A call it is making holds a
+%% monitor on the callee until the reply, so read them while it is
+%% suspended in its receive loop.
+quiet_monitors(Pid) ->
+    ok = sys:suspend(Pid),
+    try process_info(Pid, monitors) after ok = sys:resume(Pid) end.
 
 learns({'DOWN', _, process, Source, _}, Source) -> true;
 learns({'EXIT', _, {shutdown, {db_unavailable, _}}}, _Source) -> true;
