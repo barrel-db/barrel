@@ -57,7 +57,7 @@ Add to your `rebar.config`:
 
 ```erlang
 {deps, [
-    {barrel_vectordb, "~> 2.5"}
+    {barrel_vectordb, "~> 2.7"}
 ]}.
 ```
 
@@ -69,7 +69,7 @@ For cross-encoder reranking, add barrel_rerank:
 
 ```erlang
 {deps, [
-    {barrel_vectordb, "~> 2.5"},
+    {barrel_vectordb, "~> 2.7"},
     {barrel_rerank, "~> 1.0"}
 ]}.
 ```
@@ -525,8 +525,8 @@ Cross-encoder reranking for improved search relevance. Use after initial vector 
 ```erlang
 %% Add barrel_rerank to your deps
 {deps, [
-    {barrel_vectordb, "~> 2.5"},
-    {barrel_embed, "~> 2.5"},
+    {barrel_vectordb, "~> 2.7"},
+    {barrel_embed, "~> 2.6"},
     {barrel_rerank, "~> 1.0"}
 ]}.
 ```

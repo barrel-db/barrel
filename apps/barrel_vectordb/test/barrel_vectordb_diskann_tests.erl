@@ -32,7 +32,6 @@ diskann_test_() ->
     }.
 
 %% Disk mode tests
-%% Now uses standalone RocksDB when barrel_vectordb_store is not running
 %% Each test manages its own setup/cleanup to ensure proper RocksDB lifecycle
 diskann_disk_test_() ->
     [

@@ -10,7 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A filtered search that has to scan the whole store, because few documents pass the filter, now scans in a separate process. The store keeps answering other calls and writes meanwhile, and the scan sees the store as it was when the search arrived. At most `max_scans` scans run at once per store (half the schedulers by default).
 
+### Removed
+- The single-instance `barrel_vectordb_store` module. Start a store with `barrel_vectordb:start_link/1`.
+
 ### Fixed
+- A DiskANN index always keeps its id mapping in its own directory. Opening one no longer calls whatever process holds the name `barrel_vectordb_store`, which could delay the open by 5 seconds. An index created while the removed module was running kept its ids in that module's database, outside its own backups, and must be rebuilt.
 - A metadata filter now applies before the result limit in vector, keyword and hybrid searches. A closer or more frequent match outside the filter can no longer hide an eligible document.
 
 ## [2.6.0] - 2026-11-16
