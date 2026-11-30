@@ -104,7 +104,7 @@ ok = barrel_vectordb:add_vector(Store, Id, Text, Metadata, Vector).
 %% Search with metadata filter
 {ok, Results} = barrel_vectordb:search(Store, <<"query">>, #{
     k => 10,
-    filter => fun(Meta) -> maps:get(type, Meta) =:= important end
+    filter => fun(Meta) -> maps:get(type, Meta, undefined) =:= important end
 }).
 
 %% Search with optimized options (skip text/metadata for faster results)
@@ -150,10 +150,10 @@ ok = barrel_vectordb:checkpoint(Store).
 
 ```erlang
 barrel_vectordb:start_link(#{
-    name => my_store,              %% Store name (required)
+    name => my_store,              %% Store name (default: barrel_vectordb_store)
     path => "/var/data/vectors",   %% RocksDB path
     dimensions => 768,             %% Vector dimensions (default: 768)
-    backend => hnsw,               %% Index backend: hnsw (default) or faiss
+    backend => hnsw,               %% Index backend: hnsw (default), faiss or diskann
     embedder => EmbedderConfig,    %% Embedding provider (optional)
     hnsw => #{                     %% HNSW index parameters
         m => 16,
@@ -167,11 +167,11 @@ barrel_vectordb:start_link(#{
 
 ## Index Backends
 
-barrel_vectordb supports two vector index backends:
+barrel_vectordb supports three vector index backends: HNSW (the default), FAISS and DiskANN. Every backend uses the app's C NIF for distances, built with CMake when the app compiles, with an Erlang fallback.
 
 ### HNSW (Default)
 
-Pure Erlang HNSW implementation. No external dependencies.
+HNSW graph written in Erlang, kept in memory and persisted with the store.
 
 ```erlang
 {ok, _} = barrel_vectordb:start_link(#{
@@ -194,13 +194,13 @@ Add to your `rebar.config`:
 {profiles, [
     {faiss, [
         {deps, [
-            {barrel_faiss, {git, "https://github.com/barrel-db/barrel.git", {branch, "main"}}}
+            {barrel_faiss, "~> 1.0"}
         ]}
     ]}
 ]}.
 ```
 
-Requires FAISS library installed on your system. See [barrel_faiss README](https://github.com/barrel-db/barrel) for installation instructions.
+Requires the FAISS library installed on your system. See the [barrel_faiss README](https://github.com/barrel-db/barrel/blob/main/apps/barrel_faiss/README.md) for installation instructions.
 
 **Usage:**
 
@@ -220,12 +220,11 @@ Requires FAISS library installed on your system. See [barrel_faiss README](https
 
 | Feature | HNSW | FAISS |
 |---------|------|-------|
-| Dependencies | None | barrel_faiss NIF |
+| Native code | The app's distance NIF | The FAISS library, through barrel_faiss |
 | Insert speed | Baseline | 1.6-3x faster |
 | Search speed | Baseline | 2x faster |
 | Index build | Baseline | 6x faster |
 | Delete speed | Fast (native) | Slower (soft delete) |
-| Memory | Higher | Lower |
 
 **When to use FAISS:**
 - Large indexes (>100K vectors)
@@ -233,9 +232,21 @@ Requires FAISS library installed on your system. See [barrel_faiss README](https
 - Search latency is critical
 
 **When to use HNSW:**
-- Simpler deployment (no NIF)
+- No system FAISS library to install
 - Frequent deletions
 - Smaller indexes
+
+### DiskANN
+
+A graph index kept on disk, for stores larger than memory; inside a store it always runs in disk mode. Its options (`r`, `l_build`, `l_search`, `hot_layer`, `hot_max_size`) and when to choose it are in [DiskANN](docs/features.md#diskann-index).
+
+```erlang
+{ok, _} = barrel_vectordb:start_link(#{
+    name => my_store,
+    path => "/tmp/vectors",
+    backend => diskann
+}).
+```
 
 ## Vector Quantization
 
@@ -605,11 +616,21 @@ close, a kill or an interrupted compaction. See [disk BM25](docs/bm25-disk.md).
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `k` | 5 | Number of results to return |
-| `filter` | - | Predicate `fun(Metadata) -> boolean()` applied before top-k in vector, BM25 and hybrid search |
+| `k` | 5 for vector search, 10 for BM25 and hybrid | Number of results to return |
+| `filter` | - | Predicate `fun(Metadata) -> boolean()`, applied before the limit in vector, BM25 and hybrid search. A document without metadata reaches it as `#{}`, so read fields with a default (`maps:get(Key, Meta, Default)`). A predicate that raises or returns something other than a boolean makes the search answer `{error, invalid_filter}` |
 | `include_text` | true | Include text in results |
 | `include_metadata` | true | Include metadata in results |
-| `ef_search` | max(k, 50) | Search width (higher = better recall, slower) |
+| `ef_search` | max(k, 50) | HNSW search width (higher = better recall, slower) |
+| `l_search` | the index's `l_search` (100) | DiskANN search width; DiskANN returns at most this many results |
+
+Hybrid search also takes:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `fusion` | `rrf` | `rrf` (reciprocal rank fusion) or `linear` (weighted scores) |
+| `rrf_k` | 60 | RRF constant |
+| `bm25_weight`, `vector_weight` | 0.5, 0.5 | Weights for `linear` fusion |
+| `query_vector` | - | Use this vector for the vector branch instead of embedding the query |
 
 With a filter, vector search takes neighbors from the index and checks
 them in distance order, asking for more when too few pass. When that
@@ -628,8 +649,9 @@ branches before fusion. Use a fast, deterministic predicate.
 |-----------|---------|-------------|
 | `m` | 16 | Max connections per node |
 | `ef_construction` | 200 | Build-time search width |
-| `ef_search` | 50 | Default query-time search width |
 | `distance_fn` | cosine | `cosine` or `euclidean` |
+
+`ef_search` is a search option (see Search Options), not an index parameter.
 
 ## Testing
 

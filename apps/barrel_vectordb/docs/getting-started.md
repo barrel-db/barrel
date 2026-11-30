@@ -84,7 +84,7 @@ ok = barrel_vectordb:add_vector(Store, Id, Text, Metadata, Vector).
 %% Search with metadata filter
 {ok, Results} = barrel_vectordb:search(Store, <<"query">>, #{
     k => 10,
-    filter => fun(Meta) -> maps:get(type, Meta) =:= important end
+    filter => fun(Meta) -> maps:get(type, Meta, undefined) =:= important end
 }).
 
 %% Search with optimized options (skip text/metadata for faster results)
@@ -140,11 +140,21 @@ barrel_vectordb:start_link(#{
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `k` | 5 | Number of results to return |
-| `filter` | - | Function `fun(Metadata) -> boolean()` to filter results |
+| `k` | 5 for vector search, 10 for BM25 and hybrid | Number of results to return |
+| `filter` | - | Predicate `fun(Metadata) -> boolean()`, applied before the limit in vector, BM25 and hybrid search. A document without metadata reaches it as `#{}`, so read fields with a default (`maps:get(Key, Meta, Default)`). A predicate that raises or returns something other than a boolean makes the search answer `{error, invalid_filter}` |
 | `include_text` | true | Include text in results |
 | `include_metadata` | true | Include metadata in results |
-| `ef_search` | max(k, 50) | Search width (higher = better recall, slower) |
+| `ef_search` | max(k, 50) | HNSW search width (higher = better recall, slower) |
+| `l_search` | the index's `l_search` (100) | DiskANN search width; DiskANN returns at most this many results |
+
+Hybrid search also takes:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `fusion` | `rrf` | `rrf` (reciprocal rank fusion) or `linear` (weighted scores) |
+| `rrf_k` | 60 | RRF constant |
+| `bm25_weight`, `vector_weight` | 0.5, 0.5 | Weights for `linear` fusion |
+| `query_vector` | - | Use this vector for the vector branch instead of embedding the query |
 
 ## HNSW Parameters
 
@@ -152,8 +162,9 @@ barrel_vectordb:start_link(#{
 |-----------|---------|-------------|
 | `m` | 16 | Max connections per node |
 | `ef_construction` | 200 | Build-time search width |
-| `ef_search` | 50 | Default query-time search width |
 | `distance_fn` | cosine | `cosine` or `euclidean` |
+
+`ef_search` is a search option (see Search Options), not an index parameter.
 
 ## Index Backends
 
@@ -205,8 +216,7 @@ SSD-optimized Vamana graph for billion-scale vector search with minimal memory.
         r => 64,                    %% Max out-degree
         l_build => 100,             %% Build search width
         l_search => 100,            %% Query search width
-        storage_mode => disk,       %% memory | disk
-        hot_enabled => true         %% Enable hot layer for fast writes
+        hot_layer => true           %% Enable hot layer for fast writes
     }
 }).
 ```
