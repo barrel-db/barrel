@@ -28,7 +28,13 @@ def rebar_config_deps(app_dir):
     m = re.search(r"^\{deps,\s*\[(.*?)\]\}\s*\.", text, re.S | re.M)
     if not m:
         return set()
-    return set(re.findall(r"\{\s*([a-z_][a-z_0-9]*)\s*,", m.group(1)))
+    deps = m.group(1)
+    # {Name, Vsn, {pkg, Package}}: the package requires Package, not Name.
+    alias = re.compile(r'\{\s*[a-z_][a-z_0-9]*\s*,\s*"[^"]*"\s*,'
+                       r'\s*\{\s*pkg\s*,\s*([a-z_][a-z_0-9]*)\s*\}\s*\}')
+    names = set(alias.findall(deps))
+    deps = alias.sub("", deps)
+    return names | set(re.findall(r"\{\s*([a-z_][a-z_0-9]*)\s*,", deps))
 
 
 def tarball_requirements(app_dir, app):
