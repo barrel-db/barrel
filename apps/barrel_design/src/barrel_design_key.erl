@@ -1,9 +1,9 @@
 %% @doc Order-preserving view keys (encoding version 1).
 %%
 %% A key is null, false, true, a signed 64-bit integer, a UTF-8 text or
-%% an array of keys. Encoded keys compare as bytes in this order:
-%% null < false < true < integers (numeric) < texts (UTF-8 byte order)
-%% < arrays (element by element, a shorter prefix first). Each value is
+%% an array of keys. Encoded keys compare as bytes in this order: null,
+%% false, true, integers (numeric), texts (UTF-8 byte order), then arrays
+%% (element by element, a shorter prefix first). Each value is
 %% self-delimiting, so an array prefix such as `[<<"Ada">>]' selects
 %% exactly the keys whose first component is `<<"Ada">>'.
 %%
