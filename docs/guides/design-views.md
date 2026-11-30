@@ -46,6 +46,8 @@ Design = #{name => <<"receivables">>, version => 1,
 View = {<<"receivables">>, <<"open_by_customer">>}.
 ```
 
+`select` keeps only open invoices. The first part of `key` groups them by customer, and the second puts each customer's invoices in due-date order. `value` adds the lines on one invoice. `_sum` adds those invoice amounts when you ask for the customer's balance.
+
 The view builds in the background. Take the database's last write and let the read wait until the view includes it. You get Ada's invoices in due-date order:
 
 ```erlang
@@ -88,7 +90,7 @@ barrel_design:query(Db, View, #{key_prefix => [<<"Ada">>], group_level => 1,
     #{status => complete, checkpoint => #{...}, generation => 1}}
 ```
 
-Without `freshness`, a read answers at once from the rows saved so far, so right after the payment it may still show 2,550. Wait for the write when the answer must include it, as before issuing a statement. (The outputs above come from a run of these lines; the checkpoints are elided.)
+Ada now owes 750 cents. For a dashboard, you can show the latest balance Barrel has ready: without `freshness`, a read answers at once from the rows saved so far, so right after the payment it may still show 2,550. For a statement that must include this payment, use `freshness => {wait_for, Paid}`. (The outputs above come from a run of these lines; the checkpoints are elided.)
 
 ## How it works
 
