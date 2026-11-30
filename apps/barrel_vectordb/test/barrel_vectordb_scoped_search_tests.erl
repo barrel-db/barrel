@@ -45,6 +45,37 @@ wide_scope(VectorBackend, Backend) ->
         file:del_dir_r(Dir)
     end.
 
+%% DiskANN returns at most its search width (l_search, 100 by default), so
+%% a scoped search widens that width too: eligible documents beyond the
+%% 100 nearest are still found from the index, without a full scan.
+diskann_widening_test_() ->
+    {timeout, 120, fun diskann_widening/0}.
+
+diskann_widening() ->
+    Name = binary:encode_hex(crypto:strong_rand_bytes(12)),
+    Dir = filename:join("/tmp", binary_to_list(Name)),
+    Config = #{name => Name, path => Dir, dimension => 2, backend => diskann,
+               diskann => #{distance_fn => euclidean}},
+    {ok, Store} = barrel_vectordb:start_link(Config),
+    try
+        %% every 50th document passes: the fifth is about the 250th nearest
+        Docs = [{integer_to_binary(I), <<"doc">>,
+                 #{box => case I rem 50 of 0 -> inbox; _ -> sent end},
+                 [1.0, I / 1000]} || I <- lists:seq(1, 2000)],
+        {ok, #{inserted := 2000}} = barrel_vectordb:add_vector_batch(Store, Docs),
+        Calls = counters:new(1, []),
+        Filter = fun(#{box := Box}) -> counters:add(Calls, 1, 1), Box =:= inbox end,
+        {ok, Hits} = barrel_vectordb:search_vector(Store, [1.0, 0.0], #{k => 5, filter => Filter}),
+        Ids = [binary_to_integer(Id) || #{key := Id} <- Hits],
+        ?assertEqual(5, length(lists:usort(Ids))),
+        ?assert(lists:all(fun(I) -> I rem 50 =:= 0 end, Ids)),
+        %% a full scan would run the filter on all 2000 documents
+        ?assert(counters:get(Calls, 1) < 1000)
+    after
+        ok = barrel_vectordb:stop(Store),
+        file:del_dir_r(Dir)
+    end.
+
 exercise(VectorBackend, Backend) ->
     Name = binary:encode_hex(crypto:strong_rand_bytes(12)),
     Dir = filename:join("/tmp", binary_to_list(Name)),
