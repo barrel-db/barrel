@@ -1,31 +1,26 @@
 # barrel_design
 
-Barrel views keep a list current as documents change: which invoices are open, and how much each customer owes. The application reads the list whenever a dashboard opens, and can wait for a recent payment to be included before issuing a statement.
+Ada has two open invoices. A billing dashboard needs to show both, in due-date order, and tell her how much she owes. With barrel_design, you define that list once, as a view. Barrel updates it in the background as invoices change.
+
+In the walkthrough, you'll list Ada's invoices, see that she owes 2,550 cents, and mark the 1,800-cent invoice paid. Then you'll ask Barrel to wait until the view includes that payment and see her new balance of 750 cents.
+
+Start with [Your first view](https://github.com/barrel-db/barrel/blob/main/docs/guides/design-views.md#your-first-view). It runs from an empty shell and needs no Wasm toolchain.
 
 A design is a named, versioned collection of views installed in a barrel_docdb database. Each view selects documents with a BQL condition and turns each one into ordered key/value rows, from document paths or from a WebAssembly map, totalled with `_sum`, `_count` or a Wasm reducer at read time. Use it when an application asks for the same categorized lists and totals over and over. Designs can be published to other nodes as signed statements that each node admits under its own trust policy.
 
-The app is optional and needs Erlang/OTP 29 (its runtime, erlang_wasm 0.14.0, requires it). Build and test it from the repository root:
+barrel_design needs Erlang/OTP 29 (its runtime, erlang_wasm 0.14.0, requires it). Add it next to barrel_docdb:
+
+```erlang
+%% rebar.config
+{deps, [{barrel_docdb, "~> 3.4"}, {barrel_design, "~> 0.1"}]}.
+```
+
+In the Barrel repository, build and test it from the root:
 
 ```sh
 # from the repository root
 rebar3 as design compile
 rebar3 as design ct --dir apps/barrel_design/test
-```
-
-Start with [Your first view](https://github.com/barrel-db/barrel/blob/main/docs/guides/design-views.md#your-first-view): open invoices for one customer and their total, with no toolchain. Install a design and read a category total:
-
-```erlang
-Db = <<"billing">>,   %% the database of "Your first view", with its two invoices
-Design = #{name => <<"receivables">>, version => 1,
-           views => #{<<"open_by_customer">> => #{
-               select => <<"SELECT * FROM db WHERE type = 'invoice' AND status = 'open'">>,
-               key => [#{path => [<<"customer">>], type => text, category => true},
-                       #{path => [<<"due_on">>], type => text}],
-               value => #{sum => [<<"line_cents">>]}, reduce => '_sum'}}},
-{ok, #{outcome := installed}} = barrel_design:install(Db, Design, #{}),
-{ok, [#{key := [<<"Ada">>], value := 2550}], _} =
-    barrel_design:query(Db, {<<"receivables">>, <<"open_by_customer">>},
-                        #{key_prefix => [<<"Ada">>], group_level => 1}).
 ```
 
 Optionally, try a Wasm map on sample documents without installing anything. In a shell started from the repository root:
