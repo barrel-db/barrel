@@ -96,7 +96,7 @@ Enable the hot layer for sub-millisecond write latency:
     dimension => 768,
     storage_mode => disk,
     base_path => <<"/path/to/index">>,
-    hot_enabled => true,
+    hot_layer => true,
     hot_max_size => 10000,           %% Max vectors in hot layer
     hot_compaction_threshold => 0.8  %% Compact at 80% capacity
 }).
