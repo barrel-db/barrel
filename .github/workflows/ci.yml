@@ -199,7 +199,7 @@ jobs:
         with:
           release: '14.3'
           prepare: |
-            pkg install -y erlang rebar3 cmake git python3 snappy lz4 zstd pkgconf
+            pkg install -y erlang rebar3 cmake git python3 snappy liblz4 zstd pkgconf
           run: |
             set -e
             rebar3 compile
