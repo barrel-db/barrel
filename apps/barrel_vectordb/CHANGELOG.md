@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-04
+
 ### Fixed
 - The NIF now builds on FreeBSD. The build ran only on Linux and macOS, so a FreeBSD build shipped without it, and BSD make rejected the job flag of the parallel build.
 
