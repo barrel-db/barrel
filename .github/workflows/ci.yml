@@ -5,6 +5,8 @@ name: CI
 #   - leaf:     each standalone library builds and tests on its own, which
 #               catches hidden cross-app dependencies before publishing
 #   - windows-ngram: barrel_ngram's NIFs built with MSVC on Windows
+#   - freebsd:  barrel_ngram's and barrel_vectordb's NIFs built and tested
+#               on FreeBSD, where BSD make needs an explicit job count
 #   - faiss:    optional FAISS backend leg (needs the FAISS C++ library)
 #   - design:   optional barrel_design leg (erlang_wasm, OTP 29)
 #   - server:   network server leg (pulls livery + transports)
@@ -183,6 +185,32 @@ jobs:
           }
       - name: EUnit
         run: rebar3 as test eunit
+
+  # The NIF hooks of barrel_ngram and barrel_vectordb must run on FreeBSD
+  # too, and BSD make rejects a parallel build without a job count. One
+  # umbrella build in a FreeBSD VM, so RocksDB compiles once.
+  freebsd:
+    name: NIFs (barrel_ngram, barrel_vectordb, FreeBSD)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          prepare: |
+            pkg install -y erlang rebar3 cmake git python3 snappy lz4 zstd pkgconf
+          run: |
+            set -e
+            rebar3 compile
+            for so in apps/barrel_ngram/priv/barrel_ngram_nif.so \
+                      apps/barrel_ngram/priv/barrel_ngram_fs_nif.so \
+                      apps/barrel_vectordb/priv/barrel_vectordb_nif.so; do
+              test -f "$so" || { echo "missing $so"; exit 1; }
+            done
+            erl -noshell -pa _build/default/lib/*/ebin \
+              -eval 'true = barrel_vectordb_distance:nif_available(), {module, _} = code:ensure_loaded(barrel_ngram_fs), {module, _} = code:ensure_loaded(barrel_ngram_roaring), halt().'
+            rebar3 as test eunit --app barrel_ngram,barrel_vectordb
 
   faiss:
     name: FAISS backend
