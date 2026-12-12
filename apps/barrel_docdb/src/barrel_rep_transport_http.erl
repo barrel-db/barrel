@@ -138,6 +138,9 @@ has_userinfo(Url) ->
         _:_ -> false
     end.
 
+%% An empty path stays empty: the path check then rejects the URL.
+strip_trailing_slash(<<>>) ->
+    <<>>;
 strip_trailing_slash(Path) ->
     case binary:last(Path) of
         $/ -> strip_trailing_slash(binary:part(Path, 0,
