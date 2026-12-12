@@ -1491,32 +1491,33 @@ userinfo_keys(Url) ->
         false -> []
     end.
 
-%% A custom transport owns its endpoint shape.
-check_endpoint(#{node := Node, db := Db} = Endpoint, Transport)
-  when Transport =:= undefined; Transport =:= barrel_rep_transport_dist ->
-    case is_atom(Node) andalso is_binary(Db)
-         andalso barrel_docdb:validate_db_name(Db) =:= ok of
-        true -> ok;
-        false -> throw({invalid, {invalid_endpoint, Endpoint}})
-    end;
-check_endpoint(Endpoint, Transport) when Transport =:= undefined;
-                                         Transport =:= barrel_rep_transport_local;
-                                         Transport =:= barrel_rep_transport_http ->
-    case is_remote(Endpoint) of
-        true ->
-            try _ = barrel_rep_transport_http:endpoint(Endpoint), ok
-            catch error:_ -> throw({invalid, {invalid_endpoint, Endpoint}})
-            end;
-        false when is_binary(Endpoint) ->
-            case barrel_docdb:validate_db_name(Endpoint) of
-                ok -> ok;
-                {error, _} -> throw({invalid, {invalid_endpoint, Endpoint}})
-            end;
-        false ->
-            throw({invalid, {invalid_endpoint, Endpoint}})
-    end;
+%% A built-in transport takes only the endpoints it can use; without a
+%% transport the endpoint's shape picks one. A custom transport owns
+%% its endpoint shape.
+check_endpoint(Endpoint, undefined) ->
+    check_endpoint(Endpoint, get_transport_for_target(Endpoint));
+check_endpoint(#{node := Node, db := Db} = Endpoint, barrel_rep_transport_dist) ->
+    valid_endpoint(is_atom(Node) andalso valid_db_name(Db), Endpoint);
+check_endpoint(Endpoint, barrel_rep_transport_http) ->
+    valid_endpoint(is_remote(Endpoint) andalso valid_url(Endpoint), Endpoint);
+check_endpoint(Endpoint, barrel_rep_transport_local) ->
+    valid_endpoint(not is_remote(Endpoint) andalso valid_db_name(Endpoint),
+                   Endpoint);
+check_endpoint(Endpoint, barrel_rep_transport_dist) ->
+    throw({invalid, {invalid_endpoint, Endpoint}});
 check_endpoint(_Endpoint, _Transport) ->
     ok.
+
+valid_endpoint(true, _Endpoint) -> ok;
+valid_endpoint(false, Endpoint) -> throw({invalid, {invalid_endpoint, Endpoint}}).
+
+valid_db_name(Db) when is_binary(Db) -> barrel_docdb:validate_db_name(Db) =:= ok;
+valid_db_name(_) -> false.
+
+valid_url(Endpoint) ->
+    try _ = barrel_rep_transport_http:endpoint(Endpoint), true
+    catch error:_ -> false
+    end.
 
 check_option(mode, V) when V =:= one_shot; V =:= continuous -> ok;
 check_option(direction, V) when V =:= push; V =:= pull; V =:= both -> ok;
