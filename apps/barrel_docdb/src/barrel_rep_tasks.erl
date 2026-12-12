@@ -490,8 +490,8 @@ spawn_task(#{id := TaskId, config := Config}, State) ->
 run_task(Parent, TaskId, Config, SourceTransport, TargetTransport) ->
     %% Endpoints resolve once at task start (normalized URL, auth from
     %% the sync_auth env), so the same term flows everywhere.
-    Source = resolve_endpoint(maps:get(source, Config)),
-    Target = resolve_endpoint(maps:get(target, Config)),
+    Source = resolve_endpoint(maps:get(source, Config), SourceTransport),
+    Target = resolve_endpoint(maps:get(target, Config), TargetTransport),
     Direction = maps:get(direction, Config, push),
     Mode = maps:get(mode, Config, one_shot),
 
@@ -501,7 +501,9 @@ run_task(Parent, TaskId, Config, SourceTransport, TargetTransport) ->
         mode => Mode,
         batch_size => maps:get(batch_size, Config, ?DEFAULT_BATCH_SIZE),
         filter => maps:get(filter, Config, #{}),
-        wait_for => [resolve_endpoint(W)
+        %% wait_for entries have no transport option: as in validation,
+        %% their shape picks it (see missing_at/2)
+        wait_for => [resolve_endpoint(W, undefined)
                      || W <- maps:get(wait_for, Config, [])],
         attachments => maps:get(attachments, Config, true),
         att_batch_size => maps:get(att_batch_size, Config,
@@ -1301,13 +1303,18 @@ doc_to_task(Doc) ->
         Doc).
 
 %% The persisted config uses binary keys and wire-safe values: enums
-%% as binaries, the filter through barrel_rep_filter, and remote
+%% as binaries, the filter through barrel_rep_filter, and HTTP
 %% endpoints by their URL and tuning keys (no secrets in task docs;
-%% credentials resolve from the app env at task start).
+%% credentials resolve from the app env at task start). Endpoints of
+%% other transports are kept as given.
 config_to_map(Config) ->
     maps:fold(
-        fun(source, V, Acc) -> Acc#{<<"source">> => endpoint_to_doc(V)};
-           (target, V, Acc) -> Acc#{<<"target">> => endpoint_to_doc(V)};
+        fun(source, V, Acc) ->
+               Acc#{<<"source">> =>
+                        endpoint_to_doc(V, get_transport(source, Config))};
+           (target, V, Acc) ->
+               Acc#{<<"target">> =>
+                        endpoint_to_doc(V, get_transport(target, Config))};
            (mode, V, Acc) -> Acc#{<<"mode">> => atom_to_binary(V, utf8)};
            (direction, V, Acc) ->
                Acc#{<<"direction">> => atom_to_binary(V, utf8)};
@@ -1319,7 +1326,9 @@ config_to_map(Config) ->
            (filter, V, Acc) ->
                Acc#{<<"filter">> => barrel_rep_filter:to_wire(V)};
            (wait_for, V, Acc) ->
-               Acc#{<<"wait_for">> => [endpoint_to_doc(W) || W <- V]};
+               Acc#{<<"wait_for">> =>
+                        [endpoint_to_doc(W, get_transport_for_target(W))
+                         || W <- V]};
            (attachments, V, Acc) -> Acc#{<<"attachments">> => V};
            (att_batch_size, V, Acc) -> Acc#{<<"att_batch_size">> => V};
            (att_durability, V, Acc) ->
@@ -1329,7 +1338,7 @@ config_to_map(Config) ->
         #{},
         Config).
 
-endpoint_to_doc(#{url := Url} = Endpoint) ->
+endpoint_to_doc(#{url := Url} = Endpoint, barrel_rep_transport_http) ->
     maps:fold(fun(pool, V, Acc) -> Acc#{<<"pool">> => atom_to_binary(V)};
                  (request_timeout, infinity, Acc) ->
                       Acc#{<<"request_timeout">> => <<"infinity">>};
@@ -1339,7 +1348,7 @@ endpoint_to_doc(#{url := Url} = Endpoint) ->
                       Acc#{atom_to_binary(K) => V};
                  (_, _, Acc) -> Acc
               end, #{<<"url">> => Url}, Endpoint);
-endpoint_to_doc(Other) ->
+endpoint_to_doc(Other, _Transport) ->
     Other.
 
 %% Reads both the map form and the older URL-only form.
@@ -1568,13 +1577,15 @@ is_remote(Term) when is_binary(Term) ->
     binary:match(Term, <<"://">>) =/= nomatch;
 is_remote(_) -> false.
 
-%% Remote endpoints normalize once (URL identity, auth from the
-%% sync_auth env); local database names pass through.
-resolve_endpoint(Term) ->
-    case is_remote(Term) of
-        true -> barrel_rep_transport_http:endpoint(Term);
-        false -> Term
-    end.
+%% Only an HTTP side normalizes (URL identity, auth from the sync_auth
+%% env); any other transport gets its endpoint as given. Without a
+%% transport the endpoint's shape picks one, as in check_endpoint/2.
+resolve_endpoint(Term, barrel_rep_transport_http) ->
+    barrel_rep_transport_http:endpoint(Term);
+resolve_endpoint(Term, undefined) ->
+    resolve_endpoint(Term, get_transport_for_target(Term));
+resolve_endpoint(Term, _Transport) ->
+    Term.
 
 filter_tasks(Tasks, Filter) ->
     lists:filter(

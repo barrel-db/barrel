@@ -82,7 +82,10 @@ groups() ->
             task_replays_to_rolled_back_target,
             task_gauges,
             task_survives_stream_end,
-            task_stop_ends_stream
+            task_stop_ends_stream,
+            task_own_transport_target_url,
+            task_own_transport_source_url,
+            task_http_endpoints_normalized
         ]}
     ].
 
@@ -1427,3 +1430,77 @@ checkpoint_unauthorized_returns_error(_Config) ->
                                       #{target_transport =>
                                             barrel_rep_unauth_transport})),
     ok.
+
+%% A task's own transport gets its endpoint as given, `url' key
+%% included, also after a pause/resume reloads the persisted config.
+task_own_transport_target_url(_Config) ->
+    Target = #{url => <<"http://peer:8480">>, db => <<"test_target">>},
+    own_transport_task(
+      #{source => <<"test_source">>, target => Target,
+        target_transport => barrel_rep_url_transport, direction => push},
+      Target, <<"test_source">>, <<"test_target">>, <<"own_tgt">>).
+
+%% The same for the source side of a pull task (pull writes to source).
+task_own_transport_source_url(_Config) ->
+    Source = #{url => <<"http://peer:8480">>, db => <<"test_source">>},
+    own_transport_task(
+      #{source => Source, target => <<"test_target">>,
+        source_transport => barrel_rep_url_transport, direction => pull},
+      Source, <<"test_target">>, <<"test_source">>, <<"own_src">>).
+
+own_transport_task(Config, Endpoint, From, To, DocId) ->
+    ok = barrel_rep_url_transport:start(),
+    try
+        {ok, TaskId} = barrel_rep_tasks:start_task(
+                         Config#{mode => continuous, attachments => false}),
+        Put = fun(N) ->
+            Id = <<DocId/binary, "_", N/binary>>,
+            {ok, _} = barrel_docdb:put_doc(From, #{<<"id">> => Id}),
+            ok = wait_until(doc_in(To, Id), 50, 100)
+        end,
+        Put(<<"1">>),
+        ok = barrel_rep_tasks:pause_task(TaskId),
+        ok = barrel_rep_tasks:resume_task(TaskId),
+        {ok, #{config := Persisted}} = barrel_rep_tasks:get_task(TaskId),
+        ?assertEqual(maps:with([source, target], Config),
+                     maps:with([source, target], Persisted)),
+        Put(<<"2">>),
+        ?assertEqual([Endpoint], barrel_rep_url_transport:seen()),
+        ok = barrel_rep_tasks:delete_task(TaskId)
+    after
+        barrel_rep_url_transport:stop()
+    end.
+
+%% With no transport given, HTTP endpoints are still normalized before
+%% the HTTP transport sees them: the target, and wait_for entries
+%% (which never take the target's transport).
+task_http_endpoints_normalized(_Config) ->
+    Raw = <<"HTTP://127.0.0.1:1/db/remote/">>,
+    Resolved = #{url => <<"http://127.0.0.1:1/db/remote">>},
+    Http = barrel_rep_transport_http,
+    Callbacks = [get_doc, put_version, diff_versions, get_changes,
+                 get_local_doc, put_local_doc, delete_local_doc, db_info,
+                 sync_hlc],
+    ok = meck:new(Http, [passthrough, no_link]),
+    Seen = fun() ->
+        lists:usort([hd(A) || {_, {M, F, A}, _} <- meck:history(Http),
+                              M =:= Http, lists:member(F, Callbacks)])
+    end,
+    Run = fun(Id, Config) ->
+        ok = meck:reset(Http),
+        {ok, _} = barrel_docdb:put_doc(<<"test_source">>, #{<<"id">> => Id}),
+        {ok, T} = barrel_rep_tasks:start_task(
+                    Config#{source => <<"test_source">>, mode => continuous,
+                            attachments => false}),
+        ok = wait_until(fun() -> Seen() =/= [] end, 50, 100),
+        ok = barrel_rep_tasks:delete_task(T),
+        Seen()
+    end,
+    try
+        ?assertEqual([Resolved], Run(<<"http_target">>, #{target => Raw})),
+        ?assertEqual([Resolved], Run(<<"http_wait_for">>,
+                                     #{target => <<"test_target">>,
+                                       wait_for => [Raw]}))
+    after
+        meck:unload(Http)
+    end.
