@@ -148,6 +148,12 @@ jobs:
         with:
           path: ~/.cache/rebar3
           key: rebar3-package-${{ matrix.app }}-${{ hashFiles(format('apps/{0}/rebar.config', matrix.app)) }}
+      # barrel_ngram and barrel_vectordb take rebar3_hex from the global
+      # rebar3 config, as at publish time, not from their own rebar.config.
+      - name: Global rebar3_hex
+        run: |
+          mkdir -p ~/.config/rebar3
+          echo '{plugins, [{rebar3_hex, "7.5.0"}]}.' > ~/.config/rebar3/rebar.config
       - run: scripts/check_package.sh ${{ matrix.app }}
 
   # barrel_ngram's NIFs built natively with MSVC (no WSL). Sibling apps are
