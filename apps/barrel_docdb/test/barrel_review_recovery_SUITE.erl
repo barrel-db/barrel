@@ -22,6 +22,7 @@
          env_token_survives_resume/1,
          tuning_keys_survive_resume/1,
          invalid_configs_rejected/1,
+         transport_endpoint_mismatch_rejected/1,
          corrupted_filter_fails_on_restore/1,
          http_worker_dies_with_caller/1,
          http_stall_before_headers_times_out/1,
@@ -50,6 +51,7 @@ all() ->
      env_token_survives_resume,
      tuning_keys_survive_resume,
      invalid_configs_rejected,
+     transport_endpoint_mismatch_rejected,
      corrupted_filter_fails_on_restore,
      http_worker_dies_with_caller,
      http_stall_before_headers_times_out,
@@ -363,6 +365,37 @@ invalid_configs_rejected(Config) ->
                    Base#{filter => #{query => #{where => bogus}}})),
     ?assertEqual(Manager, whereis(barrel_rep_tasks)),
     ?assertEqual({ok, []}, barrel_rep_tasks:list_tasks()).
+
+%% An explicit built-in transport takes only the endpoints it can use:
+%% a mismatch is refused at start instead of crashing the task.
+transport_endpoint_mismatch_rejected(Config) ->
+    Db = ?config(db, Config),
+    Url = <<"http://127.0.0.1:1/db/x">>,
+    Node = #{node => node(), db => Db},
+    Local = barrel_rep_transport_local,
+    Http = barrel_rep_transport_http,
+    Dist = barrel_rep_transport_dist,
+    Base = #{source => Db, target => <<Db/binary, "_t">>, mode => one_shot},
+    Bad = [{Base#{target => Url, target_transport => Local}, Url},
+           {Base#{target => #{url => Url}, target_transport => Local},
+            #{url => Url}},
+           {Base#{target => Node, target_transport => Local}, Node},
+           {Base#{source_transport => Http}, Db},
+           {Base#{target => Node, target_transport => Http}, Node},
+           {Base#{source_transport => Dist}, Db},
+           {Base#{target => Url, target_transport => Dist}, Url}],
+    [?assertEqual({error, {invalid_endpoint, E}},
+                  barrel_rep_tasks:start_task(C))
+     || {C, E} <- Bad],
+    ?assertEqual({ok, []}, barrel_rep_tasks:list_tasks()),
+    Good = [Base#{source_transport => Local, target_transport => Local},
+            Base#{target => Url, target_transport => Http},
+            Base#{target => #{url => Url}, target_transport => Http},
+            Base#{target => Node, target_transport => Dist}],
+    [begin
+         {ok, Id} = barrel_rep_tasks:start_task(C),
+         ok = barrel_rep_tasks:delete_task(Id)
+     end || C <- Good].
 
 %% A persisted filter that no longer decodes fails the task: it never
 %% runs unfiltered.
