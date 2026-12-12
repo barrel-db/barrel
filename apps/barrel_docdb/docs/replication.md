@@ -121,6 +121,24 @@ Notes:
 - `barrel_rep:replicate/3` still accepts inline credentials (nothing is saved), but not a URL with user info.
 - `request_timeout` (default 5 minutes) bounds each whole HTTP request, an attachment download or upload included; past it the call returns `{error, request_timeout}`.
 
+### Tasks with a chosen transport
+
+You pick a side's transport with `source_transport` or `target_transport`, as with `barrel_rep:replicate/3`. Without them, the endpoint's shape decides: a database name is local, a URL or a map with `url` is HTTP, a map with `node` and `db` is distributed Erlang.
+
+```erlang
+{ok, TaskId} = barrel_rep_tasks:start_task(#{
+    source => <<"mydb">>,
+    target => #{url => <<"http://peer:8480">>, db => <<"mydb">>},
+    target_transport => my_transport,
+    mode => continuous
+}).
+```
+
+- A custom transport gets its endpoint exactly as you gave it, `url` key included. The task saves it as given, so it comes back the same after a pause, a resume or a restart.
+- The saved endpoint follows the credentials rule above: keep secrets out of it and let your transport read them from its own configuration.
+- A built-in transport you name must fit its endpoint: a database name for `barrel_rep_transport_local`, a sync URL for `barrel_rep_transport_http`, `#{node, db}` for `barrel_rep_transport_dist`. Otherwise `start_task/1` returns `{error, {invalid_endpoint, Endpoint}}`.
+- `wait_for` entries have no transport option: their shape picks it, so they name databases, URLs or nodes only.
+
 ### Attachments
 
 Tasks replicate attachments by default, same as `barrel_rep:replicate/2,3`. Attachments live on their own feed (independent of the document changes feed), so they have their own checkpoint (`att_seq`, persisted alongside `last_seq`) and their own idle-wake handling: a continuous task periodically re-checks attachments even when no document change occurs, so an attachment added to an already-replicated document still converges without any further doc write.
@@ -392,6 +410,15 @@ Implement the `barrel_rep_transport` callbacks for another wire (TCP, a message 
 
 %% ... implement each callback against your endpoint term
 ```
+
+Export the optional callbacks when you need what they give:
+
+| Callbacks | Without them | With them |
+|---|---|---|
+| `rep_id_term/1` | The whole endpoint is the identity of a `barrel_rep:replicate/3` checkpoint: change any key and replication starts from the beginning | Return only what names the database, as the HTTP transport returns its normalized URL |
+| `subscribe_changes/3` | A continuous task polls the source, backing off while idle | The task wakes on each change. Return a changes stream, as `barrel_rep_transport_dist` does |
+| `get_doc_state/2` on the source, `put_doc_state/4` on the target | Documents replicate one version at a time | Whole document states ship and the target merges them. `full_state/1` can turn this off for one endpoint, such as an older server. Body repair also needs `repair_doc_bodies/3` |
+| `att_changes/3` and the other attachment callbacks of `barrel_rep_transport` | Attachment sync reports `att_sync => skipped` | Attachments replicate with the documents |
 
 Using a custom transport:
 
