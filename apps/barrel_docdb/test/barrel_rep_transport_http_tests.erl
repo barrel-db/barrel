@@ -18,7 +18,10 @@ reject_test() ->
            <<"http://h/nope">>,
            <<"http://h/db/">>,
            <<"http://h/db/x?y=1">>,
-           <<"not a url">>],
+           <<"not a url">>,
+           %% no path, or only slashes: used to crash with badarg
+           <<"http://h:8480">>,
+           <<"http://h:8480//">>],
     lists:foreach(
         fun(Url) ->
             ?assertError({invalid_sync_url, _},

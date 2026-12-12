@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A replication task with its own transport no longer fails when its endpoint has a `url` key: the endpoint is passed to that transport as given.
+- A sync URL with no path, such as `http://host:8480`, is now reported as an invalid sync URL instead of failing with an unrelated error.
 
 ## [3.4.0] - 2026-11-29
 
