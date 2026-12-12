@@ -5,6 +5,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-12
+
+### Changed
+- Moves to livery 0.16.1 and barrel_mcp 4.9.1. Over HTTP/1.1, requests pipelined on one connection are now answered one at a time, so a slow request holds up the ones sent after it.
+- An MCP tool call cancelled by an MCP 2026-07-28 client now stops, and a tool output that breaks its own schema gets its own error instead of "Invalid tool input".
+
 ## [1.17.0] - 2026-11-29
 
 ### Added

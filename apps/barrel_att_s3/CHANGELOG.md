@@ -5,6 +5,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-12
+
+### Changed
+- Requires livery_s3 0.3.6 and livery 0.16, the versions barrel_server 1.18 uses, so both resolve together from Hex.
+
 ## [0.2.2] - 2026-11-14
 
 ### Changed
